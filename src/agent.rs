@@ -79,8 +79,23 @@ static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 pub fn kill_all() {
     for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
-        let _ = Command::new("kill").arg("-TERM").arg(pid.to_string()).status();
+        let _ = stop_command(pid, cfg!(windows)).status();
     }
+}
+
+/// The command that stops one agent. Windows has no `kill`: `taskkill /T`
+/// also ends the agent's own children (a `.cmd` wrapper's real process).
+/// The platform is a parameter so both commands are tested everywhere.
+fn stop_command(pid: u32, windows: bool) -> Command {
+    let mut cmd;
+    if windows {
+        cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+    } else {
+        cmd = Command::new("kill");
+        cmd.args(["-TERM", &pid.to_string()]);
+    }
+    cmd
 }
 
 /// Runs the agent, streams its output to the UI, saves the report to
@@ -344,6 +359,16 @@ pub fn available(agent: &AgentConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(cmd: &Command) -> Vec<String> {
+        std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn stops_agents_with_the_platform_command() {
+        assert_eq!(words(&stop_command(42, false)), ["kill", "-TERM", "42"]);
+        assert_eq!(words(&stop_command(42, true)), ["taskkill", "/PID", "42", "/T", "/F"]);
+    }
 
     #[test]
     fn parses_claude_stream_events() {

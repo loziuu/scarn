@@ -154,9 +154,10 @@ pub fn work_root() -> PathBuf {
     home().join(".scarn/work")
 }
 
-/// `~/.scarn/work/<git root with / replaced by ->`
+/// `~/.scarn/work/<git root with / replaced by ->`. Windows roots also
+/// lose `\` and the drive's `:`, which can't appear in a folder name.
 pub fn project_dir(root: &Path) -> PathBuf {
-    work_root().join(root.to_string_lossy().replace('/', "-"))
+    work_root().join(root.to_string_lossy().replace(['/', '\\', ':'], "-"))
 }
 
 pub fn slug_dir(root: &Path, slug: &str) -> PathBuf {
@@ -455,6 +456,14 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_dir_is_one_plain_folder() {
+        let name = |root: &str| project_dir(Path::new(root)).strip_prefix(work_root()).unwrap().to_string_lossy().into_owned();
+        assert_eq!(name("/Users/me/repo"), "-Users-me-repo");
+        assert_eq!(name("C:/Users/me/repo"), "C--Users-me-repo");
+        assert_eq!(name("C:\\Users\\me\\repo"), "C--Users-me-repo");
+    }
 
     /// Saved work under a fake HOME's project dir, with one Claude run.
     fn saved(root: &Path, slug: &str) -> State {

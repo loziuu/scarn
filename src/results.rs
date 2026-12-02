@@ -161,7 +161,9 @@ impl HasCommon for GenericResult {
 pub fn extract_json(out: &str) -> Option<&str> {
     if let Some(start) = out.rfind("```json") {
         let body = &out[start + 7..];
-        let end = body.find("```").unwrap_or(body.len());
+        // The block closes at a line starting with a fence; JSON strings can't
+        // hold a raw newline, so a ``` inside a value never starts a line.
+        let end = body.match_indices('\n').map(|(i, _)| i + 1).find(|&i| body[i..].trim_start().starts_with("```")).unwrap_or(body.len());
         return Some(body[..end].trim());
     }
     let t = out.trim();
@@ -186,6 +188,14 @@ mod tests {
         assert_eq!(r.common.summary, "new");
         assert_eq!(r.verdict, "clean");
         assert!(r.fixes.is_empty());
+    }
+
+    #[test]
+    fn fences_inside_values_dont_close_the_block() {
+        let out = "report\n```json\n{\"summary\":\"pipes inside a ``` fence\",\n \"verdict\":\"clean\"}\n```\n";
+        let r: ReviewResult = parse(out).unwrap();
+        assert_eq!(r.common.summary, "pipes inside a ``` fence");
+        assert_eq!(r.verdict, "clean");
     }
 
     #[test]

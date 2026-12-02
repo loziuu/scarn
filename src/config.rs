@@ -479,7 +479,13 @@ pub fn config_dir() -> PathBuf {
 
 #[cfg(not(test))]
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+/// Windows usually has no HOME, only USERPROFILE; HOME still wins where
+/// both are set (Git Bash, MSYS) so a Unix-style setup keeps its folder.
+fn home_from(home: Option<std::ffi::OsString>, profile: Option<std::ffi::OsString>) -> PathBuf {
+    home.or(profile).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// Tests never read or write the user's real config and work: one empty
@@ -589,6 +595,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_falls_back_to_userprofile() {
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(home_from(some("/home/me"), some("C:\\Users\\me")), PathBuf::from("/home/me"));
+        assert_eq!(home_from(None, some("C:\\Users\\me")), PathBuf::from("C:\\Users\\me"));
+        assert_eq!(home_from(None, None), PathBuf::from("/"));
+    }
 
     #[test]
     fn ui_tables_merge_key_by_key() {

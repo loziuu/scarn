@@ -1655,13 +1655,24 @@ fn is_chat(label: &str) -> bool {
 }
 
 /// Light markdown for answers: headings, bullet and numbered lists with
-/// hanging indents, quotes, `**bold**`, `` `code` `` and fenced code blocks.
-/// Each row is at most `width + 2` columns, its indent included.
+/// hanging indents, quotes, `**bold**`, `` `code` ``, fenced code blocks and
+/// GFM tables. Each row is at most `width + 2` columns, its indent included.
 fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
     let muted = Style::new().fg(c(MUTED));
+    let lines: Vec<&str> = text.lines().collect();
     let mut rows = vec![];
     let mut fence = false;
-    for l in text.lines() {
+    let mut next = 0;
+    while let Some(&l) = lines.get(next) {
+        next += 1;
+        if !fence
+            && let Some((cells, aligns, len)) = parse_table(&lines[next - 1..])
+            && let Some(table) = table_rows(&cells, &aligns, width)
+        {
+            rows.extend(table);
+            next += len - 1;
+            continue;
+        }
         if l.trim_start().starts_with("```") {
             fence = !fence;
             rows.push(Line::styled(format!("  {}", if fence { "┌──" } else { "└──" }), muted));
@@ -1689,12 +1700,159 @@ fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
         };
         let lead_w = lead.chars().count();
         let hang = if lead.contains('▎') { lead.clone() } else { " ".repeat(lead_w) };
-        for (i, cells) in wrap_styled(&inline_md(body, base), (width + 2).saturating_sub(lead_w).max(1)).into_iter().enumerate() {
+        for (i, cells) in wrap_display(&inline_md(body, base), (width + 2).saturating_sub(lead_w).max(1)).into_iter().enumerate() {
             let prefix = if i == 0 { Span::styled(lead.clone(), lead_style) } else { Span::styled(hang.clone(), lead_style) };
             rows.push(styled_line(vec![prefix], &cells));
         }
     }
     rows
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The GFM table that starts at `lines[0]`: its rows of cell text (header
+/// first, every row as many cells as the header), its column alignments and
+/// how many lines it takes. None unless the second line is a separator row
+/// with as many cells as the header, so stray `|` lines stay text.
+fn parse_table(lines: &[&str]) -> Option<(Vec<Vec<String>>, Vec<Align>, usize)> {
+    let (head, sep) = (lines.first()?, lines.get(1)?);
+    if !head.contains('|') || !sep.contains('|') {
+        return None;
+    }
+    let header = table_cells(head);
+    let aligns = table_cells(sep)
+        .iter()
+        .map(|s| {
+            let dashes = s.strip_prefix(':').unwrap_or(s);
+            let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+            (!dashes.is_empty() && dashes.bytes().all(|b| b == b'-')).then(|| match (s.starts_with(':'), s.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if aligns.len() != header.len() {
+        return None;
+    }
+    let len = 2 + lines[2..].iter().take_while(|l| l.contains('|') && !l.trim_start().starts_with("```")).count();
+    let mut rows = vec![header];
+    for l in &lines[2..len] {
+        let mut cells = table_cells(l);
+        cells.resize(aligns.len(), String::new());
+        rows.push(cells);
+    }
+    Some((rows, aligns, len))
+}
+
+/// A table row's cells: outer pipes are optional, `\|` is a literal pipe.
+fn table_cells(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = if t.ends_with('|') && !t.ends_with("\\|") { &t[..t.len() - 1] } else { t };
+    let mut cells = vec![String::new()];
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if chars.peek() == Some(&'|') => {
+                chars.next();
+                cells.last_mut().unwrap().push('|');
+            }
+            '|' => cells.push(String::new()),
+            _ => cells.last_mut().unwrap().push(ch),
+        }
+    }
+    cells.iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// A table as a muted box-drawing grid with a bold header. Widths are display
+/// widths (emoji take two columns), so borders line up on screen. When the
+/// table is too wide, the widest columns shrink and their text wraps inside
+/// the cell, so no row passes `width + 2`. None when even two columns per
+/// cell don't fit; the lines then show as text.
+fn table_rows(rows: &[Vec<String>], aligns: &[Align], width: usize) -> Option<Vec<Line<'static>>> {
+    let muted = Style::new().fg(c(MUTED));
+    let cells: Vec<Vec<Vec<(char, Style)>>> =
+        rows.iter().enumerate().map(|(r, row)| row.iter().map(|t| inline_md(t, if r == 0 { Style::new().bold() } else { Style::new() })).collect()).collect();
+    let mut widths: Vec<usize> = (0..aligns.len()).map(|col| cells.iter().map(|row| cells_width(&row[col])).max().unwrap_or(0).max(1)).collect();
+    let room = width.checked_sub(3 * aligns.len() + 1)?;
+    if widths.iter().map(|&w| w.min(2)).sum::<usize>() > room {
+        return None;
+    }
+    while widths.iter().sum::<usize>() > room {
+        let widest = (0..widths.len()).max_by_key(|&i| widths[i]).unwrap();
+        widths[widest] -= 1;
+    }
+    let border = |l: &str, m: &str, r: &str| {
+        let segs: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
+        Line::styled(format!("  {l}{}{r}", segs.join(m)), muted)
+    };
+    let mut out = vec![border("┌", "┬", "┐")];
+    for (r, row) in cells.iter().enumerate() {
+        let wrapped: Vec<Vec<Vec<(char, Style)>>> = row.iter().zip(&widths).map(|(cell, &w)| wrap_display(cell, w)).collect();
+        for k in 0..wrapped.iter().map(Vec::len).max().unwrap_or(1) {
+            let mut spans = vec![Span::raw("  ")];
+            for (col, lines) in wrapped.iter().enumerate() {
+                let text = lines.get(k).map(Vec::as_slice).unwrap_or(&[]);
+                let pad = widths[col].saturating_sub(cells_width(text));
+                let (left, right) = match aligns[col] {
+                    Align::Left => (0, pad),
+                    Align::Right => (pad, 0),
+                    Align::Center => (pad / 2, pad - pad / 2),
+                };
+                spans.push(Span::styled("│", muted));
+                spans.push(Span::raw(" ".repeat(left + 1)));
+                spans.extend(styled_line(vec![], text).spans);
+                spans.push(Span::raw(" ".repeat(right + 1)));
+            }
+            spans.push(Span::styled("│", muted));
+            out.push(Line::from(spans));
+        }
+        if r == 0 {
+            out.push(border("├", "┼", "┤"));
+        }
+    }
+    out.push(border("└", "┴", "┘"));
+    Some(out)
+}
+
+/// Display width of styled characters, as the terminal lays them out.
+fn cells_width(s: &[(char, Style)]) -> usize {
+    Span::raw(s.iter().map(|c| c.0).collect::<String>()).width()
+}
+
+/// `wrap_styled` by display width rather than characters, for answers, where
+/// emoji take two columns and a table cell drifting by one breaks the
+/// borders. A character wider than the whole line (an emoji at width 1)
+/// shows as `…`, so no line passes the width.
+fn wrap_display(s: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
+    let mut out = vec![];
+    let mut cur: Vec<(char, Style)> = vec![];
+    for word in s.split(|c| c.0 == ' ') {
+        if !cur.is_empty() && cells_width(&cur) + 1 + cells_width(word) > width {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push((' ', Style::new()));
+        }
+        for &c in word {
+            cur.push(c);
+            if cur.len() > 1 && cells_width(&cur) > width {
+                let last = cur.pop().unwrap();
+                out.push(std::mem::replace(&mut cur, vec![last]));
+            }
+            if cur.len() == 1 && cells_width(&cur) > width {
+                cur[0].0 = '…';
+            }
+        }
+    }
+    out.push(cur);
+    out
 }
 
 /// `**bold**` and `` `code` `` within a line; markers without a partner stay
@@ -2183,6 +2341,143 @@ mod tests {
         }
     }
 
+    pub(super) const PLANETS: &str = "| Planet       | Distance from Star (AU) | Moons | Surface Temp (°C) | Habitable? |
+|--------------|------------------------:|------:|------------------:|:----------:|
+| Veltara      | 0.42                    | 0     | 412               | ❌         |
+| Orrin Prime  | 1.08                    | 2     | 18                | ✅         |
+| Kesh-9       | 2.75                    | 14    | -87               | ❌         |
+| Mirelle      | 0.96                    | 1     | 26                | ✅         |
+| Tharsk       | 5.31                    | 63    | -152              | ❌         |
+| Ylune        | 1.44                    | 3     | -4                | ⚠️ Marginal |";
+
+    fn display_width(s: &str) -> usize {
+        Span::raw(s).width()
+    }
+
+    /// Display columns of the `│ ┼ ┬ ┴ ├ ┤ ┌ ┐ └ ┘` borders in a row.
+    fn borders(row: &str) -> Vec<usize> {
+        row.char_indices().filter(|(_, ch)| "│┼┬┴├┤┌┐└┘".contains(*ch)).map(|(i, _)| display_width(&row[..i])).collect()
+    }
+
+    #[test]
+    fn markdown_tables_render_as_aligned_grids() {
+        let rows = markdown_text(PLANETS, 98);
+        assert_eq!(rows.len(), 6 + 4, "{rows:#?}");
+        assert!(rows[0].starts_with("  ┌─") && rows[2].starts_with("  ├─") && rows[9].starts_with("  └─"), "{rows:#?}");
+        for row in &rows {
+            assert!(!row.contains('|') && !row.contains("---"), "{row:?}");
+            assert_eq!(display_width(row), display_width(&rows[0]), "{rows:#?}");
+            assert_eq!(borders(row), borders(&rows[0]), "{rows:#?}");
+            assert!(display_width(row) <= 100);
+        }
+        assert!(rows[1].contains("│ Planet      │") && rows[3].contains("│ Veltara     │"), "{rows:#?}");
+        assert!(rows[9].starts_with("  └") && rows[9].ends_with('┘'));
+        let muted = markdown_rows(PLANETS, 98);
+        assert_eq!(muted[0].style.fg, Some(c(MUTED)), "rules are muted");
+        assert_eq!(muted[3].spans[1].style.fg, Some(c(MUTED)), "cell borders are muted");
+    }
+
+    #[test]
+    fn markdown_table_alignment_markers() {
+        let rows = markdown_text("| l | c | r | n |\n|:--|:-:|--:|---|\n| a | b | c | d |\n| xxxx | yyyy | zzzz | wwww |", 60);
+        assert_eq!(rows[3], "  │ a    │  b   │    c │ d    │");
+        assert_eq!(rows[4], "  │ xxxx │ yyyy │ zzzz │ wwww │");
+    }
+
+    #[test]
+    fn markdown_table_header_is_bold_and_cells_take_inline_markdown() {
+        let rows = markdown_rows("| Name | Note |\n|---|---|\n| **x** | `y` |", 40);
+        let header: Vec<(&str, bool)> = rows[1].spans.iter().filter(|s| !s.content.trim().is_empty() && s.content != "│").map(|s| (s.content.as_ref(), s.style.add_modifier.contains(Modifier::BOLD))).collect();
+        assert_eq!(header, [("Name", true), ("Note", true)]);
+        let text: String = rows[3].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "  │ x    │ y    │", "padding counts the visible text, not the markers");
+        let x = rows[3].spans.iter().find(|s| s.content == "x").unwrap();
+        assert!(x.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(rows[3].spans.iter().find(|s| s.content == "y").unwrap().style.fg, Some(c(WARN)));
+    }
+
+    #[test]
+    fn markdown_tables_measure_wide_characters() {
+        let rows = markdown_text("| ok | mark |\n|---|:-:|\n| yes | ✅ |\n| no | ❌ |\n| maybe | ⚠️ |", 30);
+        for row in &rows {
+            assert_eq!(display_width(row), display_width(&rows[0]), "{rows:#?}");
+            assert_eq!(borders(row), borders(&rows[0]), "{rows:#?}");
+            assert!(display_width(row) <= 32);
+        }
+    }
+
+    #[test]
+    fn markdown_wide_tables_wrap_inside_their_cells() {
+        for width in 14..=100 {
+            let rows = markdown_text(PLANETS, width);
+            for row in &rows {
+                assert!(display_width(row) <= width + 2, "{width}: {row:?}");
+                assert_eq!(borders(row), borders(&rows[0]), "{width}: {rows:#?}");
+            }
+        }
+        let rows = markdown_text("| a | b |\n|---|---|\n| one two three four five | x |", 20);
+        assert_eq!(rows, [
+            "  ┌──────────────┬───┐",
+            "  │ a            │ b │",
+            "  ├──────────────┼───┤",
+            "  │ one two      │ x │",
+            "  │ three four   │   │",
+            "  │ five         │   │",
+            "  └──────────────┴───┘",
+        ]);
+    }
+
+    #[test]
+    fn markdown_tables_stay_within_the_width_however_narrow() {
+        // Below the narrowest grid the table falls back to text, which must
+        // still measure emoji by display width.
+        let checks = "| ok | mark |\n|---|:-:|\n| yes | ✅ |\n| no | ❌ |\n| maybe | ⚠️ |";
+        for table in [PLANETS, checks] {
+            for width in 1..=100 {
+                for row in markdown_text(table, width) {
+                    assert!(display_width(&row) <= width + 2, "{width}: {row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_table_gfm_edge_cases() {
+        let rows = markdown_text("a | b\n--- | ---\n1 \\| 2 | 3 | dropped\nonly |", 40);
+        assert_eq!(rows[1], "  │ a     │ b │");
+        assert_eq!(rows[3], "  │ 1 | 2 │ 3 │");
+        assert_eq!(rows[4], "  │ only  │   │");
+        assert_eq!(rows.len(), 6);
+        // No separator row as the second line: text, as before.
+        assert_eq!(markdown_text("a | b\nc | d", 40), ["  a | b", "  c | d"]);
+        assert_eq!(markdown_text("a | b\n--- | --- | ---", 40), ["  a | b", "  --- | --- | ---"]);
+    }
+
+    #[test]
+    fn markdown_tables_leave_code_and_surrounding_text_alone() {
+        assert_eq!(markdown_text("```\n| a | b |\n|---|---|\n```", 40), ["  ┌──", "  │ | a | b |", "  │ |---|---|", "  └──"]);
+        let rows = markdown_text("# Title\nIntro text\n| a |\n|---|\n| 1 |\n- after\nend", 40);
+        assert_eq!(rows, ["  Title", "  Intro text", "  ┌───┐", "  │ a │", "  ├───┤", "  │ 1 │", "  └───┘", "  • after", "  end"]);
+    }
+
+    #[test]
+    fn markdown_text_with_stray_pipes_renders_as_before() {
+        let text = "## Pipes | in prose\nUse `a | b` or **x | y** here\n> quote | pipe\n1. one | two\n|---|\n- item | more\n```\n| x | y |\n|---|---|\n```\nend | done";
+        assert_eq!(markdown_text(text, 40), [
+            "  Pipes | in prose",
+            "  Use a | b or x | y here",
+            "  ▎ quote | pipe",
+            "  1. one | two",
+            "  |---|",
+            "  • item | more",
+            "  ┌──",
+            "  │ | x | y |",
+            "  │ |---|---|",
+            "  └──",
+            "  end | done",
+        ]);
+    }
+
     #[test]
     fn tail_scrolls_back_but_not_past_the_top() {
         let v: Vec<i32> = (0..10).collect();
@@ -2472,6 +2767,36 @@ mod render_tests {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
         assert!(!s.contains("## Offset"), "headings render without their #");
+    }
+
+    #[test]
+    fn renders_a_table_in_the_chat_view() {
+        let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: "print a table".into() });
+        app.msg(Msg::Chat { role: "assistant".into(), who: "claude".into(), text: format!("Here's a table:\n\n{}\n\nDone.", super::tests::PLANETS) });
+        let s = screen(&app, 120, 40);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        assert!(s.contains("Here's a table:") && s.contains("Done.") && s.contains("Ylune"), "{s}");
+        assert!(!s.contains("|---") && !s.contains("| Planet"), "{s}");
+        // Screen columns of the table's borders, row by row, from the cells
+        // drawn (a wide emoji takes two cells), between its ┌ and ┘ corners.
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let row_text = |y: u16| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        let top = (0..40).find(|&y| row_text(y).contains('┌') && row_text(y).contains('┬')).expect(&s);
+        let bottom = (top..40).find(|&y| row_text(y).contains('┘')).expect(&s);
+        let left = (0..120).find(|&x| buf[(x, top)].symbol() == "┌").unwrap();
+        let right = (0..120).find(|&x| buf[(x, top)].symbol() == "┐").unwrap();
+        let cols = |y: u16| (left..=right).filter(|&x| ["│", "┼", "┬", "┴", "├", "┤", "┌", "┐", "└", "┘"].contains(&buf[(x, y)].symbol())).collect::<Vec<_>>();
+        assert_eq!(bottom - top + 1, 10, "{s}");
+        for y in top..=bottom {
+            assert_eq!(cols(y), cols(top), "row {y}\n{s}");
+        }
+        assert_eq!(cols(top).len(), 6, "{s}");
     }
 
     #[test]

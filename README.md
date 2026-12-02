@@ -305,6 +305,21 @@ See `scarn.example.toml`. The presets for `codex` and `copilot` have not been ru
 here (those CLIs weren't installed): check their flags with `scarn doctor` and a
 first run.
 
+## Windows
+
+Windows support is best effort: scarn is built to compile there, keeps its work
+under `%USERPROFILE%\.scarn` when `HOME` isn't set, and stops agents with
+`taskkill`, but it isn't tested on Windows. Known gaps:
+
+- The dashboard's keyboard and mouse setup (kitty keyboard flags, mouse capture)
+  is untested in Windows terminals; use `--ui simple` if it misbehaves.
+- The agent lookup (`scarn doctor`, the chat's agent switch) matches the exact
+  file name and doesn't add `.exe` or `.cmd`, so an agent named without its
+  extension shows as not on PATH. Name the agent's command with its extension
+  in the config, e.g. `command = "claude.exe"` or `command = "codex.cmd"`.
+- Some tests run a Unix `true` command as a stand-in agent, so `cargo test`
+  doesn't fully pass on Windows.
+
 ## Not yet ported from the skill
 
 - On `resume`, scarn doesn't detect edits made while it wasn't running. It re-runs
