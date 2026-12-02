@@ -809,3 +809,48 @@ fn a_new_round_starts_implement_fresh() {
     assert_eq!(e.st.round, 2);
     assert_eq!(h.resumed("implement"), vec![Vec::<String>::new(), vec![]], "round 2's implement didn't resume round 1's");
 }
+
+// ---------------------------------------------------- the run index
+
+/// `(row, round, pass, agent names)` of every recorded run, in order.
+fn runs(e: &Engine) -> Vec<(String, u32, u32, Vec<String>)> {
+    e.st.runs.iter().map(|r| (r.step.clone(), r.round, r.pass, r.agents.iter().map(|a| a.name.clone()).collect())).collect()
+}
+
+#[test]
+fn every_agent_start_is_recorded_under_its_row() {
+    let h = H::new();
+    h.file(
+        "workflows/revs.yaml",
+        "description: d\nsteps:\n  - implement\n  - test:\n      on_fail: implement\n  - review:\n      id: look\n      on_fail: implement\n  - review:\n      id: second_look\n      agent: other\n",
+    );
+    // triage's first result can't be read: its retry is a run of its own.
+    h.out("triage", json!("not a result")).out("triage", json!({"workflow": "revs"})).answer("Couldn't read", 0);
+    let (_, e) = h.run();
+    let got = runs(&e);
+    let rows: Vec<&str> = got.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(rows, vec!["triage", "triage", "environment", "implement", "test", "look", "second_look", "final", "acceptance"]);
+    // The two review entries run the same step and mode (the scripted
+    // runner writes no reports, so no `-a2`); each has its own row.
+    assert_eq!((&got[5].3, &got[6].3), (&v(&["r1p1-review-pass"]), &v(&["r1p1-review-pass"])));
+    // Both final-check agents are one run.
+    assert_eq!(got[7].3.len(), 2, "{:?}", got[7]);
+    assert!(got[7].3.iter().all(|n| n.contains("-final")), "{:?}", got[7]);
+    assert_eq!((got[4].1, got[4].2), (1, 1));
+    assert_eq!(e.st.runs[6].agents[0].agent, "other");
+    // Saved with the state, and read back.
+    let loaded = State::load(&e.st.dir()).unwrap();
+    assert_eq!(loaded.runs, e.st.runs);
+}
+
+#[test]
+fn a_state_without_runs_still_loads() {
+    let h = H::new();
+    let st = h.state();
+    let dir = st.dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut json: Value = serde_json::to_value(&st).unwrap();
+    json.as_object_mut().unwrap().remove("runs");
+    std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
+    assert!(State::load(&dir).unwrap().runs.is_empty());
+}

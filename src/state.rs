@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Usage;
 use crate::config::home;
+use crate::git;
 use crate::kb::Hit;
 use crate::workflow::defs::Workflow;
 
@@ -51,6 +53,27 @@ pub struct Legacy {
 pub struct Session {
     pub agent: String,
     pub id: String,
+}
+
+/// One start of a pipeline row's work: one agent, or several in parallel
+/// (the final check). The dashboard's step history reads these.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepRun {
+    /// The row: an entry id, or profile | triage | environment | final | acceptance.
+    pub step: String,
+    pub round: u32,
+    pub pass: u32,
+    pub agents: Vec<RunAgent>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunAgent {
+    /// Label and file stem: `r1p2-test`.
+    pub name: String,
+    /// The agent CLI's name from the config.
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -117,9 +140,15 @@ pub struct State {
     /// The conversation this work was started from, if it came from chat.
     pub chat_context: String,
     pub log: Vec<String>,
+    /// Every agent start, in order, recorded right before it runs. Works
+    /// from before this field load with none.
+    pub runs: Vec<StepRun>,
     #[serde(skip)]
     pub legacy: Option<Legacy>,
 }
+
+/// The folder under the project's dir that holds the chats, not work.
+pub const CHATS: &str = "chats";
 
 pub fn work_root() -> PathBuf {
     home().join(".scarn/work")
@@ -134,6 +163,17 @@ pub fn slug_dir(root: &Path, slug: &str) -> PathBuf {
     project_dir(root).join(slug)
 }
 
+/// The folder of existing work named by the user: a plain folder name
+/// (nothing like `../other`) that holds a state.
+fn work_dir(root: &Path, slug: &str) -> Result<PathBuf> {
+    let dir = slug_dir(root, slug);
+    let plain = !slug.is_empty() && !slug.contains(['/', '\\']) && slug != "." && slug != "..";
+    if !plain || !dir.join("state.json").is_file() {
+        bail!("no work named `{slug}` here");
+    }
+    Ok(dir)
+}
+
 pub fn slugify(request: &str) -> String {
     let words: Vec<String> = request
         .split(|c: char| !c.is_alphanumeric())
@@ -145,9 +185,26 @@ pub fn slugify(request: &str) -> String {
     if s.is_empty() { "work".into() } else { s.chars().take(48).collect() }
 }
 
+const EXCLUDED_SHOWN: usize = 50;
+
 impl State {
     pub fn dir(&self) -> PathBuf {
         slug_dir(&self.project, &self.slug)
+    }
+
+    /// The pipeline row a position shows as: the entry's id, or the harness
+    /// step's name (reserved, so never an entry id). Runs are recorded under
+    /// it, not the position, because an escalation can switch the workflow
+    /// and its indexes.
+    pub fn row_key(&self, at: Pos) -> String {
+        match at {
+            Pos::Profile => "profile".into(),
+            Pos::Triage => "triage".into(),
+            Pos::Environment => "environment".into(),
+            Pos::Entry(i) => self.workflow.as_ref().and_then(|w| w.entries.get(i)).map(|e| e.id.clone()).unwrap_or_default(),
+            Pos::Final => "final".into(),
+            Pos::Acceptance | Pos::Done => "acceptance".into(),
+        }
     }
 
     pub fn load(dir: &Path) -> Result<State> {
@@ -221,8 +278,80 @@ impl State {
         Ok(())
     }
 
+    /// The excluded paths for a prompt or `state.md`: at most
+    /// `EXCLUDED_SHOWN` of them, then a count, so a huge list can't flood
+    /// every step's prompt. `state.json` keeps the full list.
+    pub fn excluded_list(&self, code: bool) -> String {
+        if self.excluded.is_empty() {
+            return "none".into();
+        }
+        let shown: Vec<String> =
+            self.excluded.iter().take(EXCLUDED_SHOWN).map(|p| if code { format!("`{p}`") } else { p.clone() }).collect();
+        let mut s = shown.join(", ");
+        if self.excluded.len() > EXCLUDED_SHOWN {
+            let _ = write!(s, ", …and {} more (all in `{}`)", self.excluded.len() - EXCLUDED_SHOWN, self.dir().join("state.json").display());
+        }
+        s
+    }
+
     pub fn md_path(&self) -> PathBuf {
         self.dir().join("state.md")
+    }
+
+    /// What the work's agents spent, from the Claude streams under
+    /// `reports/` (so work from before this was counted is counted too).
+    /// Agents that don't report a cost add nothing.
+    pub fn spent(&self) -> Usage {
+        let mut total = Usage::default();
+        for e in std::fs::read_dir(self.dir().join("reports")).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().ends_with(".stream.jsonl")
+                && let Some(u) = std::fs::read_to_string(e.path()).ok().as_deref().and_then(crate::agent::spent)
+            {
+                total.add(&u);
+            }
+        }
+        total
+    }
+
+    /// Renames the work: its folder moves to the new slug, so
+    /// `scarn resume <new>` continues it. Returns the new slug (the name,
+    /// slugified). The caller makes sure the work isn't running.
+    pub fn rename(root: &Path, slug: &str, name: &str) -> Result<String> {
+        let new = slugify(name);
+        if new == slug {
+            return Ok(new);
+        }
+        if new == CHATS {
+            bail!("`{CHATS}` is where the chats are kept; pick another name");
+        }
+        let (from, to) = (work_dir(root, slug)?, slug_dir(root, &new));
+        let mut st = State::load(&from)?;
+        if to.exists() {
+            bail!("there's already work named `{new}`");
+        }
+        // A worktree left by a final check that was cut short would move
+        // with the folder and lose its link to the repo.
+        git::worktree_remove(root, &from.join("before"));
+        std::fs::rename(&from, &to)?;
+        let moved = |p: &mut Option<PathBuf>| {
+            if let Some(rest) = p.as_ref().and_then(|p| p.strip_prefix(&from).ok()) {
+                *p = Some(to.join(rest));
+            }
+        };
+        moved(&mut st.last_review_report);
+        moved(&mut st.profile);
+        st.log.push(format!("{} renamed from {slug}", chrono::Local::now().format("%Y-%m-%d %H:%M")));
+        st.slug = new.clone();
+        st.save()?;
+        Ok(new)
+    }
+
+    /// Deletes the work's state and reports; code changes stay.
+    pub fn delete(root: &Path, slug: &str) -> Result<()> {
+        let dir = work_dir(root, slug)?;
+        git::worktree_remove(root, &dir.join("before"));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     pub fn list(root: &Path) -> Vec<State> {
@@ -250,11 +379,7 @@ impl State {
         let _ = writeln!(o, "- Round: {}, build pass: {}", self.round, self.build_pass);
         let _ = writeln!(o, "- Reviewed up to: {}", none(&self.reviewed));
         let _ = writeln!(o, "- Next: {}", self.position());
-        let _ = writeln!(
-            o,
-            "- Excluded (not this work's): {}",
-            if self.excluded.is_empty() { "none".into() } else { self.excluded.join(", ") }
-        );
+        let _ = writeln!(o, "- Excluded (not this work's): {}", self.excluded_list(false));
 
         let _ = writeln!(o, "\n## Acceptance criteria\n");
         if self.criteria.is_empty() {
@@ -324,5 +449,89 @@ impl State {
             let _ = writeln!(o, "- {l}");
         }
         o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saved work under a fake HOME's project dir, with one Claude run.
+    fn saved(root: &Path, slug: &str) -> State {
+        let st = State { slug: slug.into(), project: root.to_path_buf(), request: "fix it".into(), ..Default::default() };
+        st.save().unwrap();
+        let reports = st.dir().join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let result = r#"{"type":"result","is_error":false,"total_cost_usd":0.5,"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000,"output_tokens":90}}"#;
+        std::fs::write(reports.join("r1p1-test.stream.jsonl"), format!("{{\"type\":\"system\",\"subtype\":\"init\"}}\n{result}\n")).unwrap();
+        std::fs::write(reports.join("r1p1-test.md"), "done").unwrap();
+        std::fs::write(reports.join("r1p1-text.md"), r#"{"type":"result","total_cost_usd":9}"#).unwrap();
+        st
+    }
+
+    #[test]
+    fn spent_adds_up_the_saved_claude_streams() {
+        let root = tempfile::tempdir().unwrap();
+        let st = saved(root.path(), "fix-it");
+        let u = st.spent();
+        assert_eq!((u.cost, u.tokens()), (0.5, 1100), "only .stream.jsonl counts");
+        std::fs::write(st.dir().join("reports/r1p2-review.stream.jsonl"), r#"{"type":"result","total_cost_usd":0.25,"usage":{"output_tokens":5}}"#).unwrap();
+        let u = st.spent();
+        assert_eq!((u.cost, u.tokens()), (0.75, 1105));
+        assert_eq!(State { slug: "none".into(), project: root.path().into(), ..Default::default() }.spent(), Usage::default());
+    }
+
+    #[test]
+    fn rename_moves_the_work_and_its_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut st = saved(root.path(), "fix-it");
+        st.last_review_report = Some(st.dir().join("reports/r1p1-test.md"));
+        st.profile = Some(PathBuf::from("/elsewhere/profile.md"));
+        st.save().unwrap();
+        saved(root.path(), "taken");
+
+        assert_eq!(State::rename(root.path(), "fix-it", "Login: Bug!").unwrap(), "login-bug");
+        assert!(!slug_dir(root.path(), "fix-it").exists());
+        let moved = State::load(&slug_dir(root.path(), "login-bug")).unwrap();
+        assert_eq!(moved.slug, "login-bug");
+        assert_eq!(moved.last_review_report, Some(slug_dir(root.path(), "login-bug").join("reports/r1p1-test.md")));
+        assert_eq!(moved.profile, Some(PathBuf::from("/elsewhere/profile.md")), "paths outside the work stay");
+        assert!(moved.log.last().unwrap().ends_with("renamed from fix-it"));
+        assert_eq!(moved.spent().cost, 0.5, "reports moved along");
+
+        assert!(State::rename(root.path(), "login-bug", "taken").unwrap_err().to_string().contains("already work named `taken`"));
+        assert!(State::rename(root.path(), "login-bug", "Chats").unwrap_err().to_string().contains("chats"));
+        assert!(State::rename(root.path(), "nope", "x").unwrap_err().to_string().contains("no work named `nope`"));
+        assert_eq!(State::rename(root.path(), "login-bug", "login bug").unwrap(), "login-bug", "same name: nothing to do");
+        assert_eq!(State::list(root.path()).iter().map(|s| s.slug.as_str()).collect::<Vec<_>>().len(), 2);
+    }
+
+    #[test]
+    fn delete_removes_only_that_work() {
+        let root = tempfile::tempdir().unwrap();
+        saved(root.path(), "a");
+        saved(root.path(), "b");
+        State::delete(root.path(), "a").unwrap();
+        assert_eq!(State::list(root.path()).into_iter().map(|s| s.slug).collect::<Vec<_>>(), ["b"]);
+        assert!(State::delete(root.path(), "a").is_err());
+        let other = tempfile::tempdir().unwrap();
+        saved(other.path(), "c");
+        let escape = format!("../{}/c", project_dir(other.path()).file_name().unwrap().to_string_lossy());
+        assert!(State::delete(root.path(), &escape).unwrap_err().to_string().contains("no work named"));
+        assert!(slug_dir(other.path(), "c").exists(), "another project's work is out of reach");
+    }
+
+    #[test]
+    fn excluded_list_caps_what_it_shows() {
+        let mut st = State { slug: "w".into(), ..Default::default() };
+        assert_eq!(st.excluded_list(true), "none");
+        st.excluded = vec!["a.rs".into(), "b.rs".into()];
+        assert_eq!(st.excluded_list(true), "`a.rs`, `b.rs`");
+        assert_eq!(st.excluded_list(false), "a.rs, b.rs");
+        st.excluded = (0..EXCLUDED_SHOWN + 7).map(|i| format!("f{i}")).collect();
+        let s = st.excluded_list(false);
+        assert_eq!(s.matches(", f").count(), EXCLUDED_SHOWN - 1);
+        assert!(s.contains("…and 7 more"), "{s}");
+        assert!(!s.contains(&format!("f{EXCLUDED_SHOWN}")), "{s}");
     }
 }

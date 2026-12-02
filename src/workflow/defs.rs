@@ -488,6 +488,10 @@ pub fn parse_workflow(name: &str, text: &str, source: Source, layers: &Layers, c
         for (step, opts) in &raw {
             let sf = load_step(layers, step)?;
             let id = opts.id.clone().unwrap_or_else(|| step.clone());
+            // The dashboard's history keys rows by id and harness step name.
+            if RESERVED.contains(&id.as_str()) {
+                bail!("`{id}` is the name of a step scarn runs itself: give the entry another `id:`");
+            }
             if entries.iter().any(|e| e.id == id) {
                 bail!("two entries have the id `{id}`: give one of them `id:`");
             }

@@ -250,8 +250,10 @@ pub enum UiMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TabName {
+    /// `log` named the Log tab, the shipped default until the pipeline's
+    /// step history replaced it; configs copied from the example still say it.
     #[default]
-    Log,
+    #[serde(alias = "log")]
     Proof,
     Decisions,
     Knowledge,
@@ -312,7 +314,7 @@ impl Default for DashboardConfig {
         DashboardConfig {
             sidebar_width: 26,
             agent_pane: 58,
-            default_tab: TabName::Log,
+            default_tab: TabName::Proof,
             accent: crate::ui::theme::DEFAULT_ACCENT.into(),
             show_cost: true,
             tool_calls: ToolCalls::All,
@@ -621,6 +623,16 @@ mod tests {
         let ui: UiConfig = toml::from_str("[dashboard]\nmouse = false").unwrap();
         assert!(!ui.dashboard.mouse);
         assert!(toml::from_str::<UiConfig>("[dashboard]\nmouse = \"yes\"").is_err());
+    }
+
+    #[test]
+    fn the_old_log_tab_opens_criteria_and_proof() {
+        assert_eq!(UiConfig::default().dashboard.default_tab, TabName::Proof);
+        let ui: UiConfig = toml::from_str("[dashboard]\ndefault_tab = \"log\"").unwrap();
+        assert_eq!(ui.dashboard.default_tab, TabName::Proof);
+        let ui: UiConfig = toml::from_str("[dashboard]\ndefault_tab = \"state\"").unwrap();
+        assert_eq!(ui.dashboard.default_tab.index(), 3);
+        assert!(toml::from_str::<UiConfig>("[dashboard]\ndefault_tab = \"logs\"").is_err());
     }
 
     #[test]

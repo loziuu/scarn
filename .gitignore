@@ -1,0 +1,24 @@
+# Rust build output
+target/
+**/*.rs.bk
+*.pdb
+
+# Coverage / profiling
+*.profraw
+*.profdata
+lcov.info
+tarpaulin-report.html
+flamegraph.svg
+perf.data*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Env / local secrets
+.env
+.env.*

@@ -181,6 +181,27 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     Ok(RunOutput { report, session_id: stream.session_id, usage: stream.usage })
 }
 
+/// The lines a saved Claude stream showed live: each event through the same
+/// parser `run_full` used, so the dashboard's history matches what streamed.
+pub fn replay(jsonl: &str) -> Vec<String> {
+    let mut stream = StreamState::default();
+    jsonl.lines().flat_map(|l| stream.event(l)).collect()
+}
+
+/// What a saved Claude stream spent: its `result` events, added up. None
+/// when it has none (a text agent's output, a run that died early).
+pub fn spent(jsonl: &str) -> Option<Usage> {
+    jsonl
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "result")
+        .map(|v| usage(&v))
+        .reduce(|mut a, b| {
+            a.add(&b);
+            a
+        })
+}
+
 /// Claude Code's `--output-format stream-json`: one JSON event per line.
 /// Tool calls and text are shown as they happen; the final `result`
 /// event carries the report and the cost.

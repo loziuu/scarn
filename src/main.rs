@@ -33,17 +33,21 @@ Without a command, scarn opens the chat with `[steps] chat` (else `default_agent
 In the chat:
   /run <request>   start the workflow, with the conversation as its context
   /resume [slug]   continue unfinished work
+  /work            every workflow with its tokens and cost: resume, rename or delete one
   /list, /doctor   what `scarn list` and `scarn doctor` print
   /agent [name]    list the agents, or switch
   /kb <query>      attach knowledge-base sources to the next message; /kb on|off for every message
   /compact [focus] the agent summarizes the conversation, the summary replaces it
   /clear           clear the window and forget the conversation
   /help, /quit (save, discard or stay)
-In the dashboard the chat stays open while a workflow runs (read-only): `c` opens a chat
-pane, Ctrl-W switches between chat and workflow. Chats are saved in ~/.scarn/work/<project>/chats/.
+In the dashboard chat, `↑↓` recall sent prompts and `PgUp`/`PgDn` scroll. The chat stays open
+while a workflow runs (read-only): `c` opens a chat pane, Ctrl-W switches between chat and workflow. Chats are saved in ~/.scarn/work/<project>/chats/.
+In the workflow view, `f` moves focus (agent → tabs → pipeline), `1`-`4` pick a tab (the Log tab is
+gone: its messages head the State tab). With the pipeline focused, `↑↓` pick a step and show its
+newest run; `[`/`]` older/newer run, `i` its prompt or output, `Esc`/`End` back to live.
 Mouse in the dashboard: drag copies text from one pane (OSC 52; tmux needs `set -g set-clipboard on`),
-click focuses a pane, the wheel scrolls it. Shift/Option-drag selects natively; `[ui.dashboard]
-mouse = false` turns it off."
+click focuses a pane or picks a pipeline row, the wheel scrolls it. Shift/Option-drag selects natively;
+`[ui.dashboard] mouse = false` turns it off."
 )]
 struct Cli {
     /// Repository to work in (default: the current directory).
@@ -78,6 +82,12 @@ enum Cmd {
     List,
     /// Abandon a piece of work: deletes its state and reports, keeps code changes.
     Drop { slug: String },
+    /// Rename a piece of work (the name is slugified); resume it by the new name.
+    Rename {
+        slug: String,
+        #[arg(required = true, num_args = 1..)]
+        name: Vec<String>,
+    },
     /// Search the knowledge base the way the harness does.
     Kb {
         #[arg(required = true, num_args = 1..)]
@@ -121,6 +131,7 @@ fn real_main() -> Result<()> {
         Cmd::Resume { slug } => interactive(cli.ui, ui_cfg()?, || resume(&cwd, slug)),
         Cmd::List => list(&cwd),
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
+        Cmd::Rename { slug, name } => rename_work(&cwd, &slug, &name.join(" ")),
         Cmd::Kb { query, top_k } => kb_search(&cwd, &query.join(" "), top_k),
         Cmd::Doctor => doctor(&cwd),
         Cmd::Config { prompt, step, workflow } => show_config(&cwd, prompt, step, workflow),
@@ -238,6 +249,13 @@ fn prepare_resume(cwd: &Path, slug: Option<String>) -> Result<Option<(Config, St
     if st.is_done() {
         bail!("`{}` is finished. Start a new request instead.", st.slug);
     }
+    // The excluded list was taken when the work started; paths the repo has
+    // ignored since (a build folder added to .gitignore) don't belong in it.
+    let ignored = git::ignored(&root, &st.excluded)?;
+    if !ignored.is_empty() {
+        st.excluded.retain(|p| !ignored.contains(p));
+        ui::info(&format!("{} excluded path(s) are now gitignored and were dropped from the list", ignored.len()));
+    }
     // Work saved before workflows existed (D11).
     if st.legacy.is_some() {
         defs::migrate(&mut st, &Layers::new(Some(&root)), &cfg)?;
@@ -326,9 +344,14 @@ fn drop_work(cwd: &std::path::Path, slug: &str) -> Result<()> {
     if !ui::confirm(&format!("Drop `{slug}`? Its state and reports go; code changes stay."))? {
         return Ok(());
     }
-    git::worktree_remove(&root, &dir.join("before"));
-    std::fs::remove_dir_all(&dir)?;
+    State::delete(&root, slug)?;
     println!("Dropped.");
+    Ok(())
+}
+
+fn rename_work(cwd: &Path, slug: &str, name: &str) -> Result<()> {
+    let new = State::rename(&git::root(cwd)?, slug, name)?;
+    println!("Renamed `{slug}` to `{new}`. Continue it with: {BOLD}scarn resume {new}{RESET}");
     Ok(())
 }
 

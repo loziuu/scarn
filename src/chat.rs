@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::{self, Invocation};
+use crate::agent::{self, Invocation, Usage};
 use crate::config::{AgentConfig, Config};
 use crate::kb::{self, Hit, KnowledgeBases};
 use crate::prompt;
 use crate::report;
-use crate::state::project_dir;
+use crate::state::{State, project_dir};
 use crate::ui;
 
 /// What the chat asks the main thread to do.
@@ -83,6 +83,8 @@ const HELP: &str = "\
 Commands
   /run <request>     start the workflow on it, with this conversation as context
   /resume [slug]     continue unfinished work (asks which, without a slug)
+  /work              every workflow with its tokens and cost; pick one to resume,
+                     rename or delete it (also /workflows, /w)
   /list              this project's work: slug, workflow, next step (also /ls)
   /doctor            check git, config, agents, workflows and the knowledge base
   /agent [name]      show the agents, or switch (the new one hears what it missed)
@@ -206,7 +208,7 @@ impl ChatSession {
 
     /// Deletes this conversation's folder, and only that.
     fn discard(&mut self) {
-        let chats = project_dir(&self.root).join("chats");
+        let chats = project_dir(&self.root).join(crate::state::CHATS);
         if self.dir.parent() == Some(chats.as_path()) && self.dir.starts_with(crate::state::work_root()) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -341,6 +343,7 @@ impl ChatSession {
                 Ok(r) => self.system(&report::plain(&r)),
                 Err(e) => self.system(&format!("{e:#}")),
             },
+            "work" | "workflows" | "w" => return self.work_page(shared, cmds, done),
             "run" | "resume" => {
                 if let Some(w) = shared.active() {
                     self.system(&format!("A workflow is running already ({}). Ask about it here; start another when it's done.", w.slug));
@@ -355,18 +358,90 @@ impl ChatSession {
                 } else {
                     Command::Resume((!arg.is_empty()).then(|| arg.to_string()))
                 };
-                if cmds.send(c).is_err() {
-                    return false;
-                }
-                if !ui::side_chat() && done.recv().is_err() {
-                    // One stdin: wait until the workflow hands it back.
-                    return false;
-                }
+                return self.start(c, cmds, done);
             }
             _ => self.system(&format!("Unknown command `/{cmd}`.\n\n{HELP}")),
         }
         self.info();
         true
+    }
+
+    /// Hands a workflow to the main thread. Returns false to leave the chat.
+    fn start(&mut self, c: Command, cmds: &Sender<Command>, done: &Receiver<String>) -> bool {
+        if cmds.send(c).is_err() {
+            return false;
+        }
+        if !ui::side_chat() && done.recv().is_err() {
+            // One stdin: wait until the workflow hands it back.
+            return false;
+        }
+        self.info();
+        true
+    }
+
+    /// `/work`: every workflow of the project, newest first, with what it
+    /// spent; picking one offers to resume, rename or delete it. While a
+    /// workflow runs, the dialogs belong to it: the list is printed instead.
+    fn work_page(&mut self, shared: &Shared, cmds: &Sender<Command>, done: &Receiver<String>) -> bool {
+        let mut note = String::new();
+        loop {
+            let mut all: Vec<(State, Usage)> = State::list(&self.root).into_iter().map(|s| { let u = s.spent(); (s, u) }).collect();
+            all.reverse();
+            if all.is_empty() {
+                self.system("No workflows here yet. `/run <request>` starts one.");
+                return true;
+            }
+            let total = all.iter().fold(Usage::default(), |mut t, (_, u)| {
+                t.add(u);
+                t
+            });
+            let rows = report::work_rows(&all);
+            let summary = format!("{} workflows · ${:.2} · {} tokens", all.len(), total.cost, ui::tokens(total.tokens()));
+            if let Some(w) = shared.active() {
+                self.system(&format!(
+                    "{summary}\n\n{}\n\n`{}` is running: resume, rename and delete are here once it's done or paused.",
+                    rows.join("\n"),
+                    w.slug
+                ));
+                return true;
+            }
+            let body = if note.is_empty() { summary } else { format!("{note}\n\n{summary}") };
+            let mut options: Vec<&str> = rows.iter().map(String::as_str).collect();
+            options.push("Close");
+            let pick = match ui::choose_in("Workflows", &body, &options) {
+                Ok(i) if i < all.len() => i,
+                _ => return true,
+            };
+            let (st, spent) = &all[pick];
+            let slug = st.slug.clone();
+            let mut actions = vec![];
+            if !st.is_done() {
+                actions.push("Resume");
+            }
+            actions.extend(["Rename", "Delete", "Back"]);
+            let Ok(a) = ui::choose_in(&slug, &report::work_details(st, spent), &actions) else { return true };
+            note = match actions[a] {
+                "Resume" => {
+                    self.system(&format!("Resuming `{slug}`."));
+                    return self.start(Command::Resume(Some(slug)), cmds, done);
+                }
+                "Rename" => match ui::ask(&format!("New name for `{slug}` (empty keeps it):")) {
+                    Ok(name) if !name.trim().is_empty() => match State::rename(&self.root, &slug, &name) {
+                        Ok(new) => format!("Renamed `{slug}` to `{new}`."),
+                        Err(e) => format!("Couldn't rename `{slug}`: {e:#}"),
+                    },
+                    _ => String::new(),
+                },
+                "Delete" => match ui::confirm_in(&format!("Delete `{slug}`?"), "Its state, prompts and reports go; code changes stay.") {
+                    Ok(true) => match State::delete(&self.root, &slug) {
+                        Ok(()) => format!("Deleted `{slug}`."),
+                        Err(e) => format!("Couldn't delete `{slug}`: {e:#}"),
+                    },
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+        }
     }
 
     fn switch_agent(&mut self, name: &str) {
@@ -581,7 +656,7 @@ fn speaker(t: &Turn) -> String {
 /// A folder no other conversation has: `chats/<time>`, or `<time>-2`, …
 /// when two start in the same second.
 fn new_chat_dir(root: &Path) -> Result<PathBuf> {
-    let chats = project_dir(root).join("chats");
+    let chats = project_dir(root).join(crate::state::CHATS);
     std::fs::create_dir_all(&chats)?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     for i in 1.. {

@@ -4,7 +4,9 @@
 //! needs the user.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -20,10 +22,10 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 
 use super::theme::{ACCENT, CHIP, ERR, INFO, INK, LINK, MUTED, OK, SOFT, WARN, c};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Tabs};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Tabs};
 use ratatui::Frame;
 
-use super::{Frontend, Paused, strip_ansi};
+use super::{Frontend, Paused, history, strip_ansi};
 use crate::agent::Usage;
 use crate::config::{DashboardConfig, ToolCalls};
 use crate::results::Ask;
@@ -260,8 +262,19 @@ impl Frontend for Dashboard {
 // ----------------------------------------------------------------------- app
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const TABS: [&str; 5] = ["Log", "Criteria & proof", "Decisions", "Knowledge", "State"];
-const MAX_LINES: usize = 5000;
+const TABS: [&str; 4] = ["Criteria & proof", "Decisions", "Knowledge", "State"];
+/// Lines an agent pane keeps; a history loaded from disk keeps as many.
+pub(super) const MAX_LINES: usize = 5000;
+
+/// Whether an agent line shows with the `tool_calls` setting. The live pane
+/// and the history replay both filter through it, so they show the same.
+pub(super) fn shown(tool_calls: ToolCalls, line: &str) -> bool {
+    match tool_calls {
+        ToolCalls::All => true,
+        ToolCalls::Errors => !line.starts_with('⚙'),
+        ToolCalls::None => !line.starts_with('⚙') && !line.starts_with('↳'),
+    }
+}
 
 struct AgentPane {
     label: String,
@@ -275,6 +288,23 @@ struct AgentPane {
 enum Focus {
     Agent,
     Tabs,
+    Pipeline,
+}
+
+/// The agent area pinned to one run of one pipeline row, instead of
+/// following the live agents.
+#[derive(Clone, PartialEq, Debug)]
+struct Pinned {
+    /// The row's key (`State::row_key`).
+    row: String,
+    /// Index into the state's runs; None when the row hasn't run.
+    run: Option<usize>,
+}
+
+/// Where a history pane's lines come from.
+enum Source<'a> {
+    Lines(&'a [String]),
+    Missing(String),
 }
 
 /// A part of the screen a drag can select in. `draw` lists them for each
@@ -285,6 +315,8 @@ enum Region {
     /// Index among the agent panes shown.
     Agent(usize),
     Tabs,
+    /// Takes clicks to pick a row, but isn't selectable.
+    Pipeline,
     Chat,
     Dialog,
 }
@@ -359,14 +391,30 @@ struct App {
     workflow_active: bool,
     chat: Vec<ChatEntry>,
     input: String,
+    /// Prompts sent from the Message box this session, oldest first: `↑`/`↓`
+    /// walk them. Kept here, not derived from `chat`, so `/clear` keeps them.
+    sent: Vec<String>,
+    /// While walking `sent`: the index shown and the draft typed before the
+    /// first `↑`. Any edit ends the walk.
+    recall: Option<(usize, String)>,
     chat_scroll: usize,
     chat_agent: String,
     kb_auto: bool,
     attached: usize,
     accent: Color,
     st: Option<State>,
-    log: Vec<(Level, String, String)>,
+    /// What the engine logged (step titles, info, warnings, gate panels):
+    /// level, time, text. The State tab shows them, newest first.
+    messages: Vec<(Level, String, String)>,
     agents: Vec<AgentPane>,
+    /// Some while the agent area shows a picked run (history).
+    history: Option<Pinned>,
+    /// The history panes show the runs' prompts instead of their output.
+    prompt: bool,
+    /// Lines read from the work dir, by `<dir>/<name>` and whether it's the
+    /// prompt; None when the files are missing. Read when a run is picked,
+    /// kept for the session: a finished run's files don't change.
+    disk: HashMap<(PathBuf, bool), Option<Vec<String>>>,
     /// Everything the agents spent in this session of scarn.
     spent: Usage,
     started: Instant,
@@ -387,8 +435,8 @@ struct App {
     tab_max: Cell<usize>,
     /// Text for the terminal's clipboard; `run` sends it.
     copied: Option<String>,
-    /// A footer message and when it was set.
-    notice: Option<(String, Instant)>,
+    /// A footer message, its colour and when it was set.
+    notice: Option<(String, Color, Instant)>,
 }
 
 impl App {
@@ -405,14 +453,19 @@ impl App {
             workflow_active: false,
             chat: vec![],
             input: String::new(),
+            sent: vec![],
+            recall: None,
             chat_scroll: 0,
             chat_agent: String::new(),
             kb_auto: false,
             attached: 0,
             accent,
             st: None,
-            log: vec![],
+            messages: vec![],
             agents: vec![],
+            history: None,
+            prompt: false,
+            disk: HashMap::new(),
             spent: Usage::default(),
             started: Instant::now(),
             tab,
@@ -463,31 +516,36 @@ impl App {
         }
     }
 
-    fn push_log(&mut self, level: Level, text: String) {
+    fn push_message(&mut self, level: Level, text: String) {
         let t = chrono::Local::now().format("%H:%M:%S").to_string();
-        for (i, l) in text.lines().enumerate() {
-            self.log.push((level, if i == 0 { t.clone() } else { String::new() }, l.to_string()));
-        }
+        self.messages.push((level, t, text));
     }
 
     fn msg(&mut self, m: Msg) {
         match m {
-            Msg::Log(level, text) => self.push_log(level, text),
-            Msg::Panel(title, body) => {
-                self.push_log(Level::Step, title);
-                self.push_log(Level::Info, body);
+            Msg::Log(level, text) => {
+                // Step titles and warnings flash in the footer too.
+                let color = match level {
+                    Level::Step => Some(c(INFO)),
+                    Level::Warn => Some(c(WARN)),
+                    Level::Info => None,
+                };
+                if let (Some(color), Some(first)) = (color, text.lines().next()) {
+                    self.notice = Some((first.to_string(), color, Instant::now()));
+                }
+                self.push_message(level, text);
             }
+            // One message, so newest-first keeps the body under its title.
+            Msg::Panel(title, body) => self.push_message(Level::Step, format!("{title}\n{body}")),
             Msg::AgentStart { label, agent } => {
                 self.agents.push(AgentPane { label, agent, lines: vec![], started: Instant::now(), ended: None });
-                self.agent_scroll = 0;
+                // History stays where it is; the bottom border says what runs.
+                if self.history.is_none() {
+                    self.agent_scroll = 0;
+                }
             }
             Msg::AgentLine { label, line } => {
-                let shown = match self.cfg.tool_calls {
-                    ToolCalls::All => true,
-                    ToolCalls::Errors => !line.starts_with('⚙'),
-                    ToolCalls::None => !line.starts_with('⚙') && !line.starts_with('↳'),
-                };
-                if !shown {
+                if !shown(self.cfg.tool_calls, &line) {
                     return;
                 }
                 if let Some(a) = self.agents.iter_mut().rev().find(|a| a.label == label) {
@@ -501,14 +559,10 @@ impl App {
                 if let Some(a) = self.agents.iter_mut().rev().find(|a| a.label == label) {
                     a.ended = Some((secs, ok));
                 }
+                // The pipeline and the history pane show how it ended.
                 if let Some(u) = &usage {
                     self.spent.add(u);
                 }
-                if is_chat(&label) {
-                    return;
-                }
-                let spend = if self.cfg.show_cost { super::spend(usage) } else { String::new() };
-                self.push_log(if ok { Level::Info } else { Level::Warn }, format!("{label} {} in {secs}s{spend}", if ok { "finished" } else { "failed" }));
             }
             Msg::State(st) => self.st = Some(*st),
             Msg::Ask(req, reply) => {
@@ -545,7 +599,13 @@ impl App {
                 if active {
                     self.view = View::Workflow;
                     self.agent_scroll = 0;
-                    self.log.clear();
+                    self.messages.clear();
+                    // A new work reuses run names (`r1p0-triage`): the old
+                    // work's panes must not answer for them.
+                    self.agents.retain(|a| is_chat(&a.label) || a.ended.is_none());
+                    self.history = None;
+                    self.prompt = false;
+                    self.disk.clear();
                 } else {
                     self.view = View::Chat;
                     self.chat_open = false;
@@ -643,7 +703,10 @@ impl App {
                 }
             }
             KeyCode::Esc if self.chat_open => self.chat_open = false,
-            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => self.input.push('\n'),
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.recall = None;
+                self.input.push('\n');
+            }
             KeyCode::Enter => {
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
@@ -657,15 +720,24 @@ impl App {
                     return;
                 }
                 let _ = self.chat_tx.send(text.clone());
+                // Like `HISTCONTROL=ignoredups`: a repeat isn't stepped through twice.
+                if self.sent.last() != Some(&text) {
+                    self.sent.push(text.clone());
+                }
+                self.recall = None;
                 self.msg(Msg::Chat { role: "user".into(), who: "you".into(), text });
                 self.input.clear();
             }
             KeyCode::Backspace => {
+                self.recall = None;
                 self.input.pop();
             }
-            KeyCode::Char(c) if !ctrl => self.input.push(c),
-            KeyCode::Up => self.chat_scroll += 1,
-            KeyCode::Down => self.chat_scroll = self.chat_scroll.saturating_sub(1),
+            KeyCode::Char(c) if !ctrl => {
+                self.recall = None;
+                self.input.push(c);
+            }
+            KeyCode::Up => self.walk(true),
+            KeyCode::Down => self.walk(false),
             KeyCode::PageUp => self.chat_scroll += 15,
             KeyCode::PageDown => self.chat_scroll = self.chat_scroll.saturating_sub(15),
             KeyCode::End => self.chat_scroll = 0,
@@ -673,9 +745,37 @@ impl App {
         }
     }
 
+    /// `↑`/`↓` in the Message box, the way a shell does: `↑` saves what was
+    /// typed as the draft and steps back through the sent prompts, `↓` steps
+    /// forward and, past the newest, gives the draft back.
+    fn walk(&mut self, up: bool) {
+        let (i, draft) = match (self.recall.take(), up) {
+            (None, true) if self.sent.is_empty() => return,
+            (None, true) => (self.sent.len() - 1, std::mem::take(&mut self.input)),
+            (Some((i, draft)), true) => (i.saturating_sub(1), draft),
+            (Some((i, draft)), false) if i + 1 < self.sent.len() => (i + 1, draft),
+            (Some((_, draft)), false) => return self.input = draft,
+            (None, false) => return,
+        };
+        self.input = self.sent[i].clone();
+        self.recall = Some((i, draft));
+    }
+
     fn browse_key(&mut self, k: KeyEvent) {
+        let pipeline = self.focus == Focus::Pipeline;
+        match k.code {
+            KeyCode::Char('[') => return self.step_run(true),
+            KeyCode::Char(']') => return self.step_run(false),
+            KeyCode::Char('i') => return self.toggle_prompt(),
+            KeyCode::Esc | KeyCode::End | KeyCode::Char('G') if self.history.is_some() => return self.live(),
+            KeyCode::Esc if pipeline => return self.focus = Focus::Agent,
+            KeyCode::Up | KeyCode::Char('k') if pipeline => return self.move_cursor(false),
+            KeyCode::Down | KeyCode::Char('j') if pipeline => return self.move_cursor(true),
+            _ => {}
+        }
+        // With the pipeline focused, PgUp/PgDn still scroll the agent area.
         let scroll = match self.focus {
-            Focus::Agent => &mut self.agent_scroll,
+            Focus::Agent | Focus::Pipeline => &mut self.agent_scroll,
             Focus::Tabs => &mut self.tab_scroll,
         };
         match k.code {
@@ -687,12 +787,16 @@ impl App {
                 self.tab = (self.tab + TABS.len() - 1) % TABS.len();
                 self.tab_scroll = 0;
             }
-            KeyCode::Char(c @ '1'..='5') => {
+            KeyCode::Char(c @ '1'..='4') => {
                 self.tab = c as usize - '1' as usize;
                 self.tab_scroll = 0;
             }
             KeyCode::Char('f') => {
-                self.focus = if self.focus == Focus::Agent { Focus::Tabs } else { Focus::Agent };
+                self.focus = match self.focus {
+                    Focus::Agent => Focus::Tabs,
+                    Focus::Tabs => Focus::Pipeline,
+                    Focus::Pipeline => Focus::Agent,
+                };
             }
             KeyCode::Up | KeyCode::Char('k') => *scroll += 1,
             KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_sub(1),
@@ -700,6 +804,154 @@ impl App {
             KeyCode::PageDown => *scroll = scroll.saturating_sub(15),
             KeyCode::End | KeyCode::Char('G') => *scroll = 0,
             _ => {}
+        }
+    }
+
+    // --------------------------------------------------------------- history
+
+    /// The panes the live view shows: the running workflow agents, or the
+    /// last one when none runs.
+    fn live_panes(&self) -> Vec<&AgentPane> {
+        let steps: Vec<&AgentPane> = self.agents.iter().filter(|a| !is_chat(&a.label)).collect();
+        let running: Vec<&AgentPane> = steps.iter().copied().filter(|a| a.ended.is_none()).collect();
+        if running.is_empty() { steps.last().copied().into_iter().collect() } else { running }
+    }
+
+    /// The newest workflow pane with this label: the run agent's live lines.
+    fn pane(&self, name: &str) -> Option<&AgentPane> {
+        self.agents.iter().rev().find(|a| !is_chat(&a.label) && a.label == name)
+    }
+
+    fn run_running(&self, run: usize) -> bool {
+        let Some(r) = self.st.as_ref().and_then(|st| st.runs.get(run)) else { return false };
+        r.agents.iter().any(|a| self.pane(&a.name).is_some_and(|p| p.ended.is_none()))
+    }
+
+    /// The run the live panes show.
+    fn live_run(&self) -> Option<usize> {
+        let st = self.st.as_ref()?;
+        self.live_panes().last().and_then(|a| history::run_of(st, &a.label))
+    }
+
+    /// The row the pipeline cursor is on: the row shown in history, else
+    /// the row the work is at.
+    fn cursor(&self) -> String {
+        match (&self.history, &self.st) {
+            (Some(p), _) => p.row.clone(),
+            (None, Some(st)) => st.row_key(st.at),
+            (None, None) => "profile".into(),
+        }
+    }
+
+    /// The rows with an agent running, by their run's row (the label when
+    /// the run isn't recorded).
+    fn running_rows(&self) -> Vec<String> {
+        let mut rows: Vec<String> = vec![];
+        for a in self.agents.iter().filter(|a| !is_chat(&a.label) && a.ended.is_none()) {
+            let row = self.st.as_ref().and_then(|st| history::run_of(st, &a.label).map(|r| st.runs[r].step.clone())).unwrap_or_else(|| a.label.clone());
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    /// Shows a row's newest run.
+    fn pick(&mut self, row: String) {
+        let run = self.st.as_ref().and_then(|st| history::newest(st, &row));
+        self.show(row, run);
+    }
+
+    /// Pins the agent area to a run; a run still running is the live view,
+    /// unless its prompt is wanted.
+    fn show(&mut self, row: String, run: Option<usize>) {
+        self.agent_scroll = 0;
+        if run.is_some_and(|r| self.run_running(r)) && !self.prompt {
+            self.history = None;
+            return;
+        }
+        self.history = Some(Pinned { row, run });
+        self.load();
+    }
+
+    fn move_cursor(&mut self, down: bool) {
+        let keys: Vec<String> = pipeline(self.st.as_ref()).into_iter().filter_map(|r| r.3).collect();
+        let next = match keys.iter().position(|k| *k == self.cursor()) {
+            Some(i) if down => i + 1,
+            Some(i) => match i.checked_sub(1) {
+                Some(i) => i,
+                None => return,
+            },
+            None => 0,
+        };
+        if let Some(row) = keys.get(next) {
+            self.pick(row.clone());
+        }
+    }
+
+    /// `[` and `]`: the older or newer run of the row shown. In live, only
+    /// older: the run before the live one.
+    fn step_run(&mut self, older: bool) {
+        let from = match &self.history {
+            Some(p) => p.run,
+            None if older => self.live_run(),
+            None => None,
+        };
+        let Some((st, from)) = self.st.as_ref().zip(from) else { return };
+        if let Some(to) = history::step(st, from, older) {
+            let row = st.runs[to].step.clone();
+            self.show(row, Some(to));
+        }
+    }
+
+    /// `i`: output or prompt. In live it pins the live run, so the panes
+    /// stay on it when the next agent starts.
+    fn toggle_prompt(&mut self) {
+        if self.history.is_some() {
+            self.prompt = !self.prompt;
+        } else {
+            let Some((st, run)) = self.st.as_ref().zip(self.live_run()) else { return };
+            self.history = Some(Pinned { row: st.runs[run].step.clone(), run: Some(run) });
+            self.prompt = true;
+        }
+        self.agent_scroll = 0;
+        self.load();
+    }
+
+    /// `Esc` and `End`: back to following the live agents.
+    fn live(&mut self) {
+        self.history = None;
+        self.prompt = false;
+        self.agent_scroll = 0;
+        self.focus = Focus::Agent;
+    }
+
+    /// Reads what the pinned run needs from disk: its prompts, or the output
+    /// of agents that aren't in memory.
+    fn load(&mut self) {
+        let Some(Pinned { run: Some(run), .. }) = &self.history else { return };
+        let Some(st) = &self.st else { return };
+        let Some(r) = st.runs.get(*run) else { return };
+        let dir = st.dir();
+        let wanted: Vec<String> = r.agents.iter().filter(|a| self.prompt || self.pane(&a.name).is_none()).map(|a| a.name.clone()).collect();
+        for name in wanted {
+            let tool_calls = self.cfg.tool_calls;
+            let prompt = self.prompt;
+            self.disk
+                .entry((dir.join(&name), prompt))
+                .or_insert_with(|| if prompt { history::prompt(&dir, &name) } else { history::output(&dir, &name, tool_calls) });
+        }
+    }
+
+    /// The lines of a run agent in the history pane.
+    fn source(&self, dir: &Path, name: &str) -> Source<'_> {
+        let cached = |prompt| self.disk.get(&(dir.join(name), prompt)).and_then(|l| l.as_deref());
+        if self.prompt {
+            return cached(true).map(Source::Lines).unwrap_or_else(|| Source::Missing(format!("files missing: prompts/{name}.md")));
+        }
+        match self.pane(name) {
+            Some(p) => Source::Lines(&p.lines),
+            None => cached(false).map(Source::Lines).unwrap_or_else(|| Source::Missing(format!("files missing: reports/{name}.md"))),
         }
     }
 
@@ -715,10 +967,13 @@ impl App {
         let hit = self.regions.borrow().iter().copied().find(|(_, r)| r.contains(at));
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.selection.set(hit.map(|(region, rect)| Selection { region, rect, anchor: at, cursor: at, done: false }));
+                // The pipeline takes clicks, but nothing in it is selectable.
+                let selectable = hit.filter(|(region, _)| *region != Region::Pipeline);
+                self.selection.set(selectable.map(|(region, rect)| Selection { region, rect, anchor: at, cursor: at, done: false }));
                 match hit {
                     Some((Region::Agent(_), _)) => self.focus = Focus::Agent,
                     Some((Region::Tabs, _)) => self.focus = Focus::Tabs,
+                    Some((Region::Pipeline, rect)) => self.click_pipeline(rect, at.y),
                     _ => {}
                 }
             }
@@ -741,7 +996,7 @@ impl App {
                 let rows = selection_rows(s.rect, s.anchor, s.cursor);
                 self.copied = Some(selection_text(&self.last.borrow(), &rows));
                 let n = rows.len();
-                self.notice = Some((format!("copied {n} line{}", if n == 1 { "" } else { "s" }), Instant::now()));
+                self.notice = Some((format!("copied {n} line{}", if n == 1 { "" } else { "s" }), c(OK), Instant::now()));
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.selection.set(None);
@@ -753,6 +1008,16 @@ impl App {
         }
     }
 
+    /// Picks the row drawn at `y` (a blank line opens the list). The build
+    /// loop row and anything below the rows change nothing.
+    fn click_pipeline(&mut self, rect: Rect, y: u16) {
+        let Some(i) = (y - rect.y).checked_sub(1) else { return };
+        if let Some((_, _, _, Some(row))) = pipeline(self.st.as_ref()).into_iter().nth(i as usize) {
+            self.focus = Focus::Pipeline;
+            self.pick(row);
+        }
+    }
+
     /// Up shows earlier content in the region, down later.
     fn wheel(&mut self, region: Region, up: bool) {
         // Panes that follow their end count rows back from it.
@@ -760,7 +1025,7 @@ impl App {
         match region {
             Region::Agent(_) => back(&mut self.agent_scroll),
             Region::Chat => back(&mut self.chat_scroll),
-            Region::Tabs if self.tab == 0 => back(&mut self.tab_scroll),
+            Region::Pipeline => {}
             Region::Tabs => self.tab_scroll = if up { self.tab_scroll.saturating_sub(WHEEL) } else { (self.tab_scroll + WHEEL).min(self.tab_max.get()) },
             Region::Dialog => {
                 if let Overlay::Modal(m) = &mut self.overlay {
@@ -920,8 +1185,15 @@ impl App {
     }
 
     fn draw_pipeline(&self, f: &mut Frame, area: Rect) {
+        let focused = self.focus == Focus::Pipeline;
+        // The cursor shows while browsing: in history, or with the focus here.
+        let cursor = (self.history.is_some() || focused).then(|| self.cursor());
+        let block = pane_block(" Pipeline ", focused, self.accent);
+        let inner = block.inner(area);
+        self.region(Region::Pipeline, inner);
         let mut lines = vec![Line::from("")];
-        for (label, status, indent) in pipeline(self.st.as_ref()) {
+        for (label, status, indent, key) in pipeline(self.st.as_ref()) {
+            let picked = key.is_some() && key == cursor;
             let (icon, style) = match status {
                 Status::Done => ("✓".to_string(), Style::new().fg(c(OK))),
                 Status::Active if self.waiting() => ("⏸".to_string(), Style::new().fg(c(WARN)).bold()),
@@ -933,25 +1205,49 @@ impl App {
                 Status::Active => Style::new().bold(),
                 Status::Done => Style::new(),
             };
-            lines.push(Line::from(vec![
-                Span::from(format!(" {}", "  ".repeat(indent))),
-                Span::styled(icon, style),
-                Span::from(" "),
-                Span::styled(label, label_style),
-            ]));
+            let mut lead = format!(" {}", "  ".repeat(indent));
+            if picked {
+                // The marker takes the column just before the icon.
+                let at = lead.len().saturating_sub(2);
+                lead.replace_range(at..at + 1, "▸");
+            }
+            let mut spans = vec![Span::from(lead), Span::styled(icon, style), Span::from(" "), Span::styled(label, label_style)];
+            if picked && let Some(k) = key.as_deref().and_then(|k| self.run_count(k)) {
+                spans.push(Span::from(format!("  {k}")).fg(c(MUTED)));
+            }
+            let mut line = Line::from(spans);
+            if picked && focused {
+                let pad = (inner.width as usize).saturating_sub(line.width());
+                line.spans.push(Span::from(" ".repeat(pad)));
+                line = line.patch_style(Modifier::REVERSED);
+            }
+            lines.push(line);
         }
         if self.waiting() {
             lines.push(Line::from(""));
             lines.push(Line::from(" ⏸ waiting for you".fg(c(WARN)).bold()));
         }
-        let block = Block::bordered().border_type(BorderType::Rounded).title(" Pipeline ").border_style(Style::new().fg(c(MUTED)));
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
 
+    /// `k/n` for the picked row when it has more than one run: which of
+    /// them shows (in live, the live one when it's this row's, else the
+    /// newest).
+    fn run_count(&self, row: &str) -> Option<String> {
+        let st = self.st.as_ref()?;
+        let shown = match &self.history {
+            Some(p) => p.run?,
+            None => self.live_run().filter(|r| st.runs[*r].step == row).or_else(|| history::newest(st, row))?,
+        };
+        let (k, n) = history::position(st, shown)?;
+        (n > 1).then(|| format!("{k}/{n}"))
+    }
+
     fn draw_agents(&self, f: &mut Frame, area: Rect) {
-        let steps: Vec<&AgentPane> = self.agents.iter().filter(|a| !is_chat(&a.label)).collect();
-        let running: Vec<&AgentPane> = steps.iter().copied().filter(|a| a.ended.is_none()).collect();
-        let shown: Vec<&AgentPane> = if running.is_empty() { steps.last().copied().into_iter().collect() } else { running };
+        if let Some(p) = &self.history {
+            return self.draw_history(f, area, p);
+        }
+        let shown = self.live_panes();
         if shown.is_empty() {
             let block = pane_block(" Agent ", self.focus == Focus::Agent, self.accent);
             self.region(Region::Agent(0), block.inner(area));
@@ -960,28 +1256,88 @@ impl App {
         }
         let areas = Layout::horizontal(vec![Constraint::Ratio(1, shown.len() as u32); shown.len()]).split(area);
         for (i, (a, r)) in shown.iter().zip(areas.iter()).enumerate() {
-            let status = match a.ended {
-                None => Span::from(format!(" {} {}s ", self.spinner(), a.started.elapsed().as_secs())).fg(c(INFO)),
-                Some((s, true)) => Span::from(format!(" ✓ {s}s ")).fg(c(OK)),
-                Some((s, false)) => Span::from(format!(" ✗ {s}s ")).fg(c(ERR)),
-            };
-            let title = Line::from(vec![Span::from(format!(" {} ", a.label)).bold(), Span::from("→ "), Span::from(a.agent.clone()).fg(self.accent), status]);
+            let title = Line::from(vec![Span::from(format!(" {} ", a.label)).bold(), Span::from("→ "), Span::from(a.agent.clone()).fg(self.accent), self.status(a)]);
             let block = pane_block("", self.focus == Focus::Agent, self.accent).title(title);
-            let inner = block.inner(*r);
-            self.region(Region::Agent(i), inner);
-            let wrapped: Vec<(String, Style)> = a
-                .lines
-                .iter()
-                .flat_map(|l| {
-                    let style = line_style(l);
-                    wrap(l, inner.width as usize).into_iter().map(move |w| (w, style))
-                })
-                .collect();
-            let lines: Vec<Line> = tail(&wrapped, inner.height as usize, self.agent_scroll)
-                .iter()
-                .map(|(t, s)| Line::styled(t.clone(), *s))
-                .collect();
-            f.render_widget(Paragraph::new(lines).block(block), *r);
+            self.draw_lines(f, *r, block, i, &a.lines);
+        }
+    }
+
+    /// How a pane's agent is doing: running for how long, or how it ended.
+    fn status(&self, a: &AgentPane) -> Span<'static> {
+        match a.ended {
+            None => Span::from(format!(" {} {}s ", self.spinner(), a.started.elapsed().as_secs())).fg(c(INFO)),
+            Some((s, true)) => Span::from(format!(" ✓ {s}s ")).fg(c(OK)),
+            Some((s, false)) => Span::from(format!(" ✗ {s}s ")).fg(c(ERR)),
+        }
+    }
+
+    /// An agent pane's text, wrapped and following its end like the live
+    /// pane; the inner area is `Region::Agent(i)`.
+    fn draw_lines(&self, f: &mut Frame, area: Rect, block: Block, i: usize, text: &[String]) {
+        let inner = block.inner(area);
+        self.region(Region::Agent(i), inner);
+        let wrapped: Vec<(String, Style)> = text
+            .iter()
+            .flat_map(|l| {
+                let style = line_style(l);
+                wrap(l, inner.width as usize).into_iter().map(move |w| (w, style))
+            })
+            .collect();
+        let height = inner.height as usize;
+        let lines: Vec<Line> = tail(&wrapped, height, self.agent_scroll).iter().map(|(t, s)| Line::styled(t.clone(), *s)).collect();
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        let focused = self.focus == Focus::Agent;
+        let top = wrapped.len().saturating_sub(height).saturating_sub(self.agent_scroll);
+        scrollbar(f, border_column(area, inner), wrapped.len(), top, if focused { self.accent } else { c(MUTED) }, focused);
+    }
+
+    /// The pinned run: one column per run agent, titled with the row, the
+    /// pass and the agent. The last column says how to get back to live,
+    /// and what runs meanwhile.
+    fn draw_history(&self, f: &mut Frame, area: Rect, p: &Pinned) {
+        let focused = self.focus == Focus::Agent;
+        let row = row_label(self.st.as_ref(), &p.row);
+        let back = Line::from(" viewing history · Esc → live ".fg(c(MUTED))).right_aligned();
+        let running = self.running_rows();
+        let marker = match running.as_slice() {
+            [] => None,
+            [one] => Some(format!(" ● {} is running ", row_label(self.st.as_ref(), one))),
+            many => Some(format!(" ● {} running ", many.iter().map(|r| row_label(self.st.as_ref(), r)).collect::<Vec<_>>().join(", "))),
+        };
+        let edge = |block: Block<'static>| match &marker {
+            Some(m) => block.title(back.clone()).title_bottom(Line::from(m.clone().fg(c(INFO))).right_aligned()),
+            None => block.title(back.clone()),
+        };
+        let (Some(st), Some(run)) = (&self.st, p.run.and_then(|r| self.st.as_ref()?.runs.get(r))) else {
+            let block = edge(pane_block("", focused, self.accent).title(Line::from(format!(" {row} ")).bold()));
+            self.region(Region::Agent(0), block.inner(area));
+            f.render_widget(Paragraph::new(format!("\n  No output yet: {row} hasn't run.").fg(c(MUTED))).block(block), area);
+            return;
+        };
+        let dir = st.dir();
+        let round = if run.round == 1 { String::new() } else { format!("round {} · ", run.round) };
+        let n = run.agents.len().max(1);
+        let areas = Layout::horizontal(vec![Constraint::Ratio(1, n as u32); n]).split(area);
+        for (i, (a, r)) in run.agents.iter().zip(areas.iter()).enumerate() {
+            let status = match self.pane(&a.name) {
+                Some(pane) => self.status(pane),
+                None => Span::from(" from disk ").fg(c(MUTED)),
+            };
+            let mut title = vec![Span::from(format!(" {row} · {round}pass {} · ", run.pass)).bold(), Span::from(a.agent.clone()).fg(self.accent), status];
+            if self.prompt {
+                title.push(Span::from("· prompt "));
+            }
+            let mut block = pane_block("", focused, self.accent).title(Line::from(title));
+            if i + 1 == n {
+                block = edge(block);
+            }
+            match self.source(&dir, &a.name) {
+                Source::Lines(lines) => self.draw_lines(f, *r, block, i, lines),
+                Source::Missing(why) => {
+                    self.region(Region::Agent(i), block.inner(*r));
+                    f.render_widget(Paragraph::new(format!("\n  {why}").fg(c(MUTED))).block(block), *r);
+                }
+            }
         }
     }
 
@@ -991,21 +1347,6 @@ impl App {
         let mut v: Vec<(String, Style)> = vec![];
         match self.tab {
             0 => {
-                for (level, t, l) in &self.log {
-                    let style = match level {
-                        Level::Step => Style::new().fg(c(INFO)).bold(),
-                        Level::Warn => Style::new().fg(c(WARN)),
-                        Level::Info => plain,
-                    };
-                    let prefix = match level {
-                        Level::Step if !t.is_empty() => "▶ ",
-                        Level::Warn if !t.is_empty() => "! ",
-                        _ => "  ",
-                    };
-                    v.push((format!("{:>8} {prefix}{l}", t), style));
-                }
-            }
-            1 => {
                 if let Some(st) = &self.st {
                     v.push(("Criteria".into(), Style::new().bold()));
                     for (i, c) in st.criteria.iter().enumerate() {
@@ -1039,7 +1380,7 @@ impl App {
                     }
                 }
             }
-            2 => {
+            1 => {
                 if let Some(st) = &self.st {
                     if st.decisions.is_empty() {
                         v.push(("No decisions yet.".into(), dim));
@@ -1056,7 +1397,7 @@ impl App {
                     }
                 }
             }
-            3 => {
+            2 => {
                 if let Some(st) = &self.st {
                     if st.context.is_empty() {
                         v.push(("Nothing retrieved yet.".into(), dim));
@@ -1069,6 +1410,29 @@ impl App {
                 }
             }
             _ => {
+                // What the engine logged, newest first, then the state file.
+                if !self.messages.is_empty() {
+                    v.push(("Messages".into(), Style::new().bold()));
+                    for (level, t, text) in self.messages.iter().rev() {
+                        let style = match level {
+                            Level::Step => Style::new().fg(c(INFO)).bold(),
+                            Level::Warn => Style::new().fg(c(WARN)),
+                            Level::Info => plain,
+                        };
+                        let mark = match level {
+                            Level::Step => "▶ ",
+                            Level::Warn => "! ",
+                            Level::Info => "  ",
+                        };
+                        // A step's title is marked; the lines under it (a panel's
+                        // body) read as plain text.
+                        for (i, l) in text.lines().enumerate() {
+                            let (t, mark, style) = if i == 0 { (t.as_str(), mark, style) } else { ("", "  ", if *level == Level::Step { plain } else { style }) };
+                            v.push((format!("{t:>8} {mark}{l}"), style));
+                        }
+                    }
+                    v.push((String::new(), plain));
+                }
                 if let Some(st) = &self.st {
                     for l in st.render().lines() {
                         let style = if l.starts_with('#') { Style::new().bold() } else { plain };
@@ -1086,13 +1450,13 @@ impl App {
         f.render_widget(block, area);
         let [bar, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         self.region(Region::Tabs, content);
-        let counts = self.st.as_ref().map(|st| [self.log.len(), st.proof.len(), st.decisions.len(), st.context.len(), 0]).unwrap_or([self.log.len(), 0, 0, 0, 0]);
+        let counts = self.st.as_ref().map(|st| [st.proof.len(), st.decisions.len(), st.context.len(), 0]).unwrap_or_default();
         let titles: Vec<Line> = TABS
             .iter()
             .zip(counts)
             .enumerate()
             .map(|(i, (t, n))| {
-                if n > 0 && i > 0 && i < 4 { Line::from(format!("{} {t} ({n})", i + 1)) } else { Line::from(format!("{} {t}", i + 1)) }
+                if n > 0 { Line::from(format!("{} {t} ({n})", i + 1)) } else { Line::from(format!("{} {t}", i + 1)) }
             })
             .collect();
         f.render_widget(
@@ -1101,15 +1465,13 @@ impl App {
         );
         let wrapped: Vec<(String, Style)> =
             self.tab_lines().into_iter().flat_map(|(l, s)| wrap(&l, content.width as usize).into_iter().map(move |w| (w, s))).collect();
-        // The log follows its end; the other tabs read from the top.
         self.tab_max.set(wrapped.len().saturating_sub(content.height as usize));
-        let lines: Vec<(String, Style)> = if self.tab == 0 {
-            tail(&wrapped, content.height as usize, self.tab_scroll).to_vec()
-        } else {
-            let start = self.tab_scroll.min(wrapped.len().saturating_sub(1));
-            wrapped.into_iter().skip(start).take(content.height as usize).collect()
-        };
+        let start = self.tab_scroll.min(wrapped.len().saturating_sub(1));
+        let total = wrapped.len();
+        let lines: Vec<(String, Style)> = wrapped.into_iter().skip(start).take(content.height as usize).collect();
         f.render_widget(Paragraph::new(lines.into_iter().map(|(t, s)| Line::styled(t, s)).collect::<Vec<_>>()), content);
+        let focused = self.focus == Focus::Tabs;
+        scrollbar(f, border_column(area, content), total, self.tab_scroll.min(self.tab_max.get()), if focused { self.accent } else { c(MUTED) }, focused);
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
@@ -1120,13 +1482,33 @@ impl App {
             },
             Overlay::Modal(_) => &[("↑↓", "select"), ("1-9", "pick"), ("Enter", "confirm"), ("PgUp/PgDn", "scroll text"), ("Ctrl-C", "pause")],
             _ if self.view == View::Chat && self.st.is_some() => {
-                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "quit")]
             }
-            _ if self.view == View::Chat => &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "quit")],
-            _ if self.chat_open => &[("Enter", "send"), ("Esc", "close chat"), ("Ctrl-W", "chat view"), ("↑↓ PgUp PgDn", "scroll")],
+            _ if self.view == View::Chat => {
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "quit")]
+            }
+            _ if self.chat_open => &[("Enter", "send"), ("Esc", "close chat"), ("Ctrl-W", "chat view"), ("↑↓", "history"), ("PgUp PgDn", "scroll")],
             _ if self.chat_mode => {
                 &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("c", "chat"), ("Ctrl-W", "chat view"), ("q", "quit")]
             }
+            _ if self.history.is_some() && self.focus == Focus::Pipeline => &[
+                ("↑↓", "step"),
+                ("[ ]", "older/newer run"),
+                ("i", if self.prompt { "output" } else { "prompt" }),
+                ("Esc", "live"),
+                ("PgUp PgDn", "scroll"),
+                ("f", "focus"),
+                ("q", "quit"),
+            ],
+            _ if self.history.is_some() => &[
+                ("[ ]", "older/newer run"),
+                ("i", if self.prompt { "output" } else { "prompt" }),
+                ("Esc", "live"),
+                ("PgUp PgDn", "scroll"),
+                ("f", "focus"),
+                ("q", "quit"),
+            ],
+            _ if self.focus == Focus::Pipeline => &[("↑↓", "step"), ("Tab/←→", "tabs"), ("f", "focus"), ("PgUp PgDn", "scroll"), ("Esc", "agent"), ("q", "quit")],
             _ => &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("End", "follow"), ("q", "quit")],
         };
         let mut spans = vec![Span::from(" ")];
@@ -1135,12 +1517,12 @@ impl App {
             spans.push(Span::from(format!(" {d}  ")).fg(c(MUTED)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
-        if let Some((text, at)) = &self.notice
+        if let Some((text, color, at)) = &self.notice
             && at.elapsed() < NOTICE
         {
             let text = format!(" {text} ");
             let w = (text.chars().count() as u16).min(area.width);
-            f.render_widget(Paragraph::new(text.fg(c(OK))), Rect { x: area.right() - w, width: w, ..area });
+            f.render_widget(Paragraph::new(text.fg(*color)), Rect { x: area.right() - w, width: w, ..area });
         }
     }
 
@@ -1162,7 +1544,9 @@ impl App {
         if self.cfg.show_cost {
             lines.push(Line::from(vec![Span::from(" cost   ").fg(c(MUTED)), Span::from(format!("${:.2}", self.spent.cost))]));
             lines.push(Line::from(vec![Span::from(" tokens ").fg(c(MUTED)), Span::from(super::tokens(self.spent.tokens()))]));
-            lines.push(Line::from(vec![Span::from("  in    ").fg(c(MUTED)), Span::from(super::tokens(self.spent.prompt()))]));
+            lines.push(Line::from(vec![Span::from("  in    ").fg(c(MUTED)), Span::from(super::tokens(self.spent.input))]));
+            lines.push(Line::from(vec![Span::from("  c.wr  ").fg(c(MUTED)), Span::from(super::tokens(self.spent.cache_write))]));
+            lines.push(Line::from(vec![Span::from("  c.rd  ").fg(c(MUTED)), Span::from(super::tokens(self.spent.cache_read))]));
             lines.push(Line::from(vec![Span::from("  out   ").fg(c(MUTED)), Span::from(super::tokens(self.spent.output))]));
         }
         lines.push(Line::from(""));
@@ -1243,8 +1627,11 @@ impl App {
                 rows.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
             }
         }
-        let shown = tail(&rows, inner.height as usize, self.chat_scroll).to_vec();
+        let height = inner.height as usize;
+        let shown = tail(&rows, height, self.chat_scroll).to_vec();
         f.render_widget(Paragraph::new(shown), inner);
+        let top = rows.len().saturating_sub(height).saturating_sub(self.chat_scroll);
+        scrollbar(f, border_column(conv, inner), rows.len(), top, self.accent, true);
 
         let hint = match busy {
             Some(a) => format!(" {} is answering… ", a.agent),
@@ -1452,9 +1839,11 @@ impl Modal {
             }
             None => vec![],
         };
-        let list_h = if self.input.is_some() { 0 } else { self.options.len() };
-        let fixed = 2 + list_h + input_lines.len() + if body_lines.is_empty() { 0 } else { 1 } + if self.input.is_some() { 2 } else { 0 };
         let max_h = area.height.saturating_sub(2) as usize;
+        // A long list (the workflows page) scrolls, keeping a few body rows.
+        let list_room = max_h.saturating_sub(2 + if body_lines.is_empty() { 0 } else { 4 }).max(1);
+        let list_h = if self.input.is_some() { 0 } else { self.options.len().min(list_room) };
+        let fixed = 2 + list_h + input_lines.len() + if body_lines.is_empty() { 0 } else { 1 } + if self.input.is_some() { 2 } else { 0 };
         let body_h = body_lines.len().min(max_h.saturating_sub(fixed).max(3));
         let height = (fixed + body_h).min(max_h) as u16;
         let rect = centered(area, width, height);
@@ -1486,6 +1875,7 @@ impl Modal {
             let scroll = self.body_scroll.min(max_scroll);
             let text: Vec<Line> = body_lines.iter().map(|l| Line::from(style_body(l))).collect();
             f.render_widget(Paragraph::new(text).scroll((scroll, 0)), parts[0]);
+            scrollbar(f, border_column(rect, parts[0]), body_lines.len(), scroll as usize, color, true);
             if max_scroll > 0 {
                 let hint = format!(" {}/{} PgUp/PgDn ", (scroll + body_h as u16).min(body_lines.len() as u16), body_lines.len());
                 let r = Rect {
@@ -1505,10 +1895,13 @@ impl Modal {
                 f.render_widget(Paragraph::new(input_lines.join("\n")).block(b), parts[i]);
             }
             None => {
+                let top = (self.sel + 1).saturating_sub(list_h);
                 let lines: Vec<Line> = self
                     .options
                     .iter()
                     .enumerate()
+                    .skip(top)
+                    .take(list_h)
                     .map(|(n, o)| {
                         if n == self.sel {
                             Line::from(vec![Span::from(" ❯ ").fg(color).bold(), Span::from(format!("{}  {o}", n + 1)).bold().fg(color)])
@@ -1533,10 +1926,17 @@ enum Status {
     Pending,
 }
 
-/// The route as rows: (label, status, indent), built from the frozen
-/// workflow. Entries an `on_fail` jumps back over (up to the final check)
-/// are indented under a "build loop" row.
-fn pipeline(st: Option<&State>) -> Vec<(String, Status, usize)> {
+/// How a row key shows: its pipeline label (an entry's step name), or the
+/// key itself for a row the workflow doesn't have.
+fn row_label(st: Option<&State>, key: &str) -> String {
+    pipeline(st).into_iter().find(|r| r.3.as_deref() == Some(key)).map(|r| r.0.trim_end_matches(" ✋").to_string()).unwrap_or_else(|| key.to_string())
+}
+
+/// The route as rows: (label, status, indent, row key), built from the
+/// frozen workflow. Entries an `on_fail` jumps back over (up to the final
+/// check) are indented under a "build loop" row, which has no key: it has
+/// no runs of its own, so it can't be picked.
+fn pipeline(st: Option<&State>) -> Vec<(String, Status, usize, Option<String>)> {
     let at = st.map(|s| s.at).unwrap_or_default();
     let pass = st.map(|s| s.build_pass).unwrap_or(0);
     // (label, position, indent); the build loop row has no position.
@@ -1578,7 +1978,8 @@ fn pipeline(st: Option<&State>) -> Vec<(String, Status, usize)> {
                 (None, Some(&lo), _) => status(lo),
                 _ => status(i),
             };
-            (label.clone(), s, *indent)
+            let key = pos.map(|p| st.map(|st| st.row_key(p)).unwrap_or_else(|| State::default().row_key(p)));
+            (label.clone(), s, *indent, key)
         })
         .collect()
 }
@@ -1588,6 +1989,33 @@ fn pane_block(title: &str, focused: bool, accent: Color) -> Block<'static> {
         .border_type(BorderType::Rounded)
         .border_style(if focused { Style::new().fg(accent) } else { Style::new().fg(c(MUTED)) })
         .title(title.to_string())
+}
+
+/// The one-cell strip of `pane`'s right border beside `rows`: where a
+/// scrollbar goes, outside the selectable inner rect, so it costs no width.
+fn border_column(pane: Rect, rows: Rect) -> Rect {
+    Rect { x: pane.right().saturating_sub(1), y: rows.y, width: 1, height: rows.height }
+}
+
+/// A scrollbar over `column` for `total` rows whose first visible row is
+/// `top`; nothing when they all fit. The track keeps the border glyph and
+/// colour, the thumb is `┃`, accented when the pane has focus.
+fn scrollbar(f: &mut Frame, column: Rect, total: usize, top: usize, border: Color, focused: bool) {
+    let height = column.height as usize;
+    if total <= height || column.width == 0 {
+        return;
+    }
+    // ratatui puts the thumb at the bottom when `position == content_length - 1`,
+    // so the content length counts the top positions, not the rows.
+    let mut state = ScrollbarState::new(total - height + 1).position(top).viewport_content_length(height);
+    let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(Style::new().fg(border))
+        .thumb_symbol("┃")
+        .thumb_style(Style::new().fg(if focused { border } else { c(MUTED) }));
+    f.render_stateful_widget(bar, column, &mut state);
 }
 
 fn line_style(l: &str) -> Style {
@@ -1795,10 +2223,10 @@ mod tests {
         assert_eq!(rows, vec!["profile", "triage ✋", "acceptance ✋"]);
         let w = shipped("refactor");
         let st = State { at: Pos::Entry(0), workflow: Some(w), ..Default::default() };
-        let rows: Vec<(String, Status, usize)> = pipeline(Some(&st));
+        let rows = pipeline(Some(&st));
         // pin's self-loop doesn't make a build loop of its own.
-        assert_eq!(rows[3], ("pin".to_string(), Status::Active, 0));
-        assert_eq!(rows[4].0, "build loop");
+        assert_eq!(rows[3], ("pin".to_string(), Status::Active, 0, Some("pin".to_string())));
+        assert_eq!((rows[4].0.as_str(), rows[4].3.as_deref()), ("build loop", None), "the build loop row can't be picked");
         let w = shipped("feature");
         let st = State { at: Pos::Entry(0), workflow: Some(w), ..Default::default() };
         assert!(pipeline(Some(&st)).iter().any(|r| r.0 == "design ✋" && r.1 == Status::Active));
@@ -1914,7 +2342,7 @@ mod render_tests {
         if std::env::var_os("SCARN_SHOW").is_some() {
             println!("{s}");
         }
-        for needle in ["scarn", "Archived items should leave", "build loop · pass 2", "r1p2-review-pass", "codex", "⚙ Read src/items/api.rs", "1 Log", "$0.42 · 1.24M tok"] {
+        for needle in ["scarn", "Archived items should leave", "build loop · pass 2", "r1p2-review-pass", "codex", "⚙ Read src/items/api.rs", "1 Criteria & proof", "$0.42 · 1.24M tok"] {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
     }
@@ -1949,6 +2377,24 @@ mod render_tests {
                 screen(&populated(), w, h);
             }
         }
+    }
+
+    #[test]
+    fn a_long_option_list_scrolls_to_the_selection() {
+        let mut app = populated();
+        let (tx, _rx) = mpsc::channel();
+        let options: Vec<String> = (1..=60).map(|i| format!("work-{i:02}")).collect();
+        app.msg(Msg::Ask(Request::Choose { title: "Workflows".into(), body: "60 workflows".into(), options }, tx));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("work-01") && !s.contains("work-60"), "{s}");
+        let Overlay::Modal(m) = &mut app.overlay else { panic!("no dialog") };
+        m.opened -= GRACE;
+        for _ in 0..59 {
+            m.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("❯ 60  work-60") && !s.contains("work-01"), "{s}");
+        assert!(s.contains("60 workflows"), "the body stays: {s}");
     }
 
     #[test]
@@ -2281,8 +2727,8 @@ mod render_tests {
         let mut app = populated();
         frame(&app, 120, 30);
         let tabs = rect_of(&app, Region::Tabs);
-        // Header, sidebar, footer, the tab titles and a pane border.
-        for (x, y) in [(5, 0), (3, 6), (50, 29), (tabs.x + 1, tabs.y - 1), (26, 6)] {
+        // Header, the pipeline's border, footer, the tab titles and a pane border.
+        for (x, y) in [(5, 0), (0, 6), (50, 29), (tabs.x + 1, tabs.y - 1), (26, 6)] {
             drag(&mut app, (x, y), (x + 10, y + 3));
             assert_eq!((app.selection.get(), app.copied.as_deref()), (None, None), "at {x},{y}");
             assert!(reversed(&frame(&app, 120, 30)).is_empty());
@@ -2313,7 +2759,7 @@ mod render_tests {
         mouse(&mut app, MouseEventKind::ScrollUp, 3, 6);
         assert_eq!((app.agent_scroll, app.tab_scroll), (0, 0), "the sidebar doesn't scroll");
         // A top-reading tab: down shows later rows, up earlier.
-        app.tab = 4;
+        app.tab = 3;
         frame(&app, 120, 30);
         mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
         assert_eq!(app.tab_scroll, 3.min(app.tab_max.get()));
@@ -2380,7 +2826,7 @@ mod render_tests {
     #[test]
     fn a_wide_character_in_the_proof_tab_is_copied_once() {
         let mut app = populated();
-        app.tab = 1;
+        app.tab = 0;
         let buf = frame(&app, 120, 30);
         let tabs = rect_of(&app, Region::Tabs);
         let y = (tabs.y..tabs.bottom()).find(|&y| buf[(tabs.x, y)].symbol() == "✅").unwrap();
@@ -2389,19 +2835,10 @@ mod render_tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_the_log_chat_dialog_and_reading_tabs_within_their_ends() {
+    fn the_wheel_scrolls_the_chat_dialog_and_reading_tabs_within_their_ends() {
         let mut app = populated();
-        frame(&app, 120, 30);
-        let tabs = rect_of(&app, Region::Tabs);
-        // The log follows its end.
-        mouse(&mut app, MouseEventKind::ScrollUp, tabs.x, tabs.y);
-        assert_eq!(app.tab_scroll, 3);
-        for _ in 0..3 {
-            mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
-        }
-        assert_eq!(app.tab_scroll, 0);
         // A top-reading tab stops at its last row.
-        app.tab = 1;
+        app.tab = 0;
         frame(&app, 120, 16);
         let tabs = rect_of(&app, Region::Tabs);
         let max = app.tab_max.get();
@@ -2467,8 +2904,8 @@ mod render_tests {
         let r = rect_of(&app, Region::Agent(0));
         drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
         assert!(!reversed(&frame(&app, 120, 30)).is_empty());
-        // A press on the sidebar.
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 3, 6);
+        // A press on the pipeline's border.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 6);
         assert!(app.selection.get().is_none() && reversed(&frame(&app, 120, 30)).is_empty());
         // A dialog opening takes the agent pane's region away.
         drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
@@ -2489,5 +2926,863 @@ mod render_tests {
         let s = frame(&app, 120, 30);
         assert_eq!(s[(agent.x - 1, agent.y - 1)].fg, app.accent);
         assert_ne!(s[(tabs.x - 1, tabs.y - 2)].fg, app.accent);
+    }
+
+    // ------------------------------------------------------------ history
+
+    use crate::state::{RunAgent, StepRun};
+
+    fn step_run(step: &str, pass: u32, agents: &[(&str, &str)]) -> StepRun {
+        StepRun { step: step.into(), round: 1, pass, agents: agents.iter().map(|(n, a)| RunAgent { name: n.to_string(), agent: a.to_string() }).collect() }
+    }
+
+    fn ran(app: &mut App, label: &str, agent: &str, lines: &[&str], ok: bool) {
+        app.msg(Msg::AgentStart { label: label.into(), agent: agent.into() });
+        for l in lines {
+            app.msg(Msg::AgentLine { label: label.into(), line: l.to_string() });
+        }
+        app.msg(Msg::AgentEnd { label: label.into(), secs: 7, ok, usage: None });
+    }
+
+    /// The feature workflow at review, pass 2: triage, test (two passes)
+    /// and review pass 1 ran in this session; design is recorded but only
+    /// on disk (under the work dir of `slug`, in the test home); review pass
+    /// 2 is running. Tool calls show only when they fail.
+    fn history_app(slug: &str) -> App {
+        let mut app = App::new(DashboardConfig { tool_calls: ToolCalls::Errors, ..Default::default() }, mpsc::channel().0);
+        let mut st = populated().st.unwrap();
+        st.slug = slug.into();
+        st.project = PathBuf::from("/tmp/scarn-history-tests");
+        st.runs = vec![
+            step_run("triage", 0, &[("r1p0-triage", "claude")]),
+            step_run("design", 0, &[("r1p0-design", "claude")]),
+            step_run("test", 1, &[("r1p1-test-area", "claude")]),
+            step_run("review", 1, &[("r1p1-review-pass", "codex")]),
+            step_run("test", 2, &[("r1p2-test-area", "claude")]),
+            step_run("review", 2, &[("r1p2-review-pass", "codex")]),
+        ];
+        app.msg(Msg::State(Box::new(st)));
+        ran(&mut app, "r1p0-triage", "claude", &["triage looked around"], true);
+        ran(&mut app, "r1p1-test-area", "claude", &["⚙ Bash cargo test", "↳ error: exit 101", "pass one failed"], false);
+        ran(&mut app, "r1p1-review-pass", "codex", &["review pass one notes"], true);
+        ran(&mut app, "r1p2-test-area", "claude", &["pass two ok"], true);
+        app.msg(Msg::AgentStart { label: "r1p2-review-pass".into(), agent: "codex".into() });
+        app.msg(Msg::AgentLine { label: "r1p2-review-pass".into(), line: "review pass two streaming".into() });
+        app
+    }
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// The screen row the pipeline shows `label` on.
+    fn row_y(s: &str, label: &str) -> u16 {
+        s.lines().position(|l| l.chars().take(26).collect::<String>().split_whitespace().any(|w| w == label)).unwrap_or_else(|| panic!("no row {label}\n{s}")) as u16
+    }
+
+    fn pinned(app: &App) -> Option<(String, Option<usize>)> {
+        app.history.as_ref().map(|p| (p.row.clone(), p.run))
+    }
+
+    #[test]
+    fn f_cycles_focus_and_the_pipeline_cursor_picks_rows() {
+        let mut app = history_app("h-cursor");
+        for want in [Focus::Tabs, Focus::Pipeline, Focus::Agent, Focus::Tabs, Focus::Pipeline] {
+            key(&mut app, KeyCode::Char('f'));
+            assert!(app.focus == want);
+        }
+        // The cursor starts on the row the work is at (live): review.
+        key(&mut app, KeyCode::Up);
+        assert_eq!(pinned(&app), Some(("test".into(), Some(4))), "test's newest run");
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(pinned(&app), Some(("implement".into(), None)));
+        key(&mut app, KeyCode::Up);
+        assert_eq!(pinned(&app).unwrap().0, "design", "the build loop row is skipped");
+        for _ in 0..10 {
+            key(&mut app, KeyCode::Up);
+        }
+        assert_eq!(pinned(&app).unwrap().0, "profile", "stops at the first row");
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(pinned(&app).unwrap().0, "triage");
+        for _ in 0..20 {
+            key(&mut app, KeyCode::Down);
+        }
+        assert_eq!(pinned(&app).unwrap().0, "acceptance", "stops at the last row");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(pinned(&app).unwrap().0, "firedrill");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(pinned(&app).unwrap().0, "final");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(pinned(&app), Some(("test".into(), Some(4))));
+
+        let s = screen(&app, 120, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        let y = row_y(&s, "test");
+        let marks: Vec<usize> = s.lines().enumerate().filter(|(_, l)| l.chars().take(26).any(|c| c == '▸')).map(|(i, _)| i).collect();
+        assert_eq!(marks, vec![y as usize], "one ▸, on test\n{s}");
+        let lit = reversed(&frame(&app, 120, 30));
+        assert!(!lit.is_empty() && lit.iter().all(|p| p.y == y && p.x < 26), "{lit:?}");
+        assert!(s.lines().nth(y as usize).unwrap().contains("2/2"), "{s}");
+        assert!(s.contains("↑↓  step"), "{s}");
+    }
+
+    #[test]
+    fn a_picked_row_shows_its_newest_finished_run() {
+        let mut app = history_app("h-pick");
+        app.pick("triage".into());
+        let s = screen(&app, 120, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        for needle in ["triage · pass 0 · claude", "✓ 7s", "triage looked around", "viewing history · Esc → live", "● review is running"] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
+        assert!(!s.contains("review pass two streaming"), "the live pane is replaced\n{s}");
+        app.pick("test".into());
+        let s = screen(&app, 120, 30);
+        for needle in ["test · pass 2 · claude", "pass two ok", "viewing history"] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
+        assert!(!s.contains("triage looked around"));
+        // A row whose newest run is still running is the live view.
+        app.pick("review".into());
+        assert_eq!(app.history, None);
+    }
+
+    #[test]
+    fn brackets_step_through_a_rows_runs_within_its_ends() {
+        let mut app = history_app("h-brackets");
+        // In live, `[` opens the run before the live one, of its row.
+        key(&mut app, KeyCode::Char('['));
+        assert_eq!(pinned(&app), Some(("review".into(), Some(3))));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("review pass one notes") && s.contains("review · pass 1 · codex"), "{s}");
+        assert!(s.lines().nth(row_y(&s, "review") as usize).unwrap().contains("1/2"), "{s}");
+        key(&mut app, KeyCode::Char('['));
+        assert_eq!(pinned(&app), Some(("review".into(), Some(3))), "no further than the first");
+        // `]` onto the running run is live.
+        key(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.history, None);
+        assert!(screen(&app, 120, 30).contains("review pass two streaming"));
+
+        app.pick("test".into());
+        key(&mut app, KeyCode::Char('['));
+        assert_eq!(pinned(&app), Some(("test".into(), Some(2))));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("pass one failed") && s.contains("1/2"), "{s}");
+        key(&mut app, KeyCode::Char(']'));
+        key(&mut app, KeyCode::Char(']'));
+        assert_eq!(pinned(&app), Some(("test".into(), Some(4))), "no further than the last");
+        // In live, `]` does nothing.
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.history, None);
+    }
+
+    #[test]
+    fn i_shows_the_prompt_in_history_and_pins_the_live_run() {
+        let mut app = history_app("h-prompt");
+        let dir = app.st.as_ref().unwrap().dir();
+        std::fs::create_dir_all(dir.join("prompts")).unwrap();
+        std::fs::write(dir.join("prompts/r1p2-test-area.md"), "# Test step\nRun the tests on realistic data.\n").unwrap();
+        std::fs::write(dir.join("prompts/r1p2-review-pass.md"), "# Review step\nRead the diff.\n").unwrap();
+        app.pick("test".into());
+        key(&mut app, KeyCode::Char('i'));
+        let s = screen(&app, 120, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        for needle in ["test · pass 2 · claude", "· prompt", "# Test step", "Run the tests on realistic data.", "i  output"] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
+        assert!(!s.contains("pass two ok"));
+        // The prompt mode stays while moving between runs.
+        key(&mut app, KeyCode::Char('['));
+        assert!(screen(&app, 120, 30).contains("files missing: prompts/r1p1-test-area.md"));
+        key(&mut app, KeyCode::Char('i'));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("pass one failed") && !s.contains("· prompt"), "{s}");
+
+        // In live, `i` pins the live run in prompt mode.
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char('i'));
+        assert_eq!(pinned(&app), Some(("review".into(), Some(5))));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("Read the diff.") && s.contains("review · pass 2 · codex"), "{s}");
+        // The next agent doesn't pull the pane away.
+        app.msg(Msg::AgentEnd { label: "r1p2-review-pass".into(), secs: 9, ok: true, usage: None });
+        app.msg(Msg::AgentStart { label: "r1p2-firedrill".into(), agent: "claude".into() });
+        assert!(screen(&app, 120, 30).contains("Read the diff."));
+        key(&mut app, KeyCode::Char('i'));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("review pass two streaming") && s.contains("✓ 9s"), "{s}");
+    }
+
+    #[test]
+    fn a_new_agent_leaves_history_alone_and_esc_or_end_go_live() {
+        for back in [KeyCode::Esc, KeyCode::End] {
+            let mut app = history_app("h-live");
+            app.msg(Msg::AgentEnd { label: "r1p2-review-pass".into(), secs: 9, ok: true, usage: None });
+            app.focus = Focus::Pipeline;
+            app.pick("test".into());
+            key(&mut app, KeyCode::Char('i'));
+            key(&mut app, KeyCode::PageUp);
+            let before = (pinned(&app), app.agent_scroll);
+            let mut st = app.st.clone().unwrap();
+            st.runs.push(step_run("firedrill", 2, &[("r1p2-firedrill", "claude")]));
+            app.msg(Msg::State(Box::new(st)));
+            app.msg(Msg::AgentStart { label: "r1p2-firedrill".into(), agent: "claude".into() });
+            app.msg(Msg::AgentLine { label: "r1p2-firedrill".into(), line: "clicking around".into() });
+            assert_eq!((pinned(&app), app.agent_scroll), before);
+            let s = screen(&app, 120, 30);
+            if std::env::var_os("SCARN_SHOW").is_some() {
+                println!("{s}");
+            }
+            assert!(s.contains("● firedrill is running") && !s.contains("clicking around"), "{s}");
+            key(&mut app, back);
+            assert!(app.history.is_none() && !app.prompt && app.agent_scroll == 0 && app.focus == Focus::Agent);
+            let s = screen(&app, 120, 30);
+            assert!(s.contains("r1p2-firedrill") && s.contains("clicking around") && !s.contains("viewing history"), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_run_from_memory_shows_what_its_live_pane_showed() {
+        let mut app = history_app("h-memory");
+        let lines = ["⚙ Bash cargo test", "↳ error: exit 101", "⚙ Read src/lib.rs", "all good"];
+        let mut st = app.st.clone().unwrap();
+        st.runs.push(step_run("firedrill", 2, &[("r1p2-firedrill", "claude")]));
+        app.msg(Msg::State(Box::new(st)));
+        app.msg(Msg::AgentStart { label: "r1p2-firedrill".into(), agent: "claude".into() });
+        for l in lines {
+            app.msg(Msg::AgentLine { label: "r1p2-firedrill".into(), line: l.into() });
+        }
+        let live = app.pane("r1p2-firedrill").unwrap().lines.clone();
+        assert_eq!(live, vec!["↳ error: exit 101", "all good"], "tool calls filtered by `errors`");
+        app.msg(Msg::AgentEnd { label: "r1p2-firedrill".into(), secs: 3, ok: true, usage: None });
+        app.msg(Msg::AgentStart { label: "r1p2-final".into(), agent: "claude".into() });
+        app.pick("firedrill".into());
+        let dir = app.st.as_ref().unwrap().dir();
+        match app.source(&dir, "r1p2-firedrill") {
+            Source::Lines(l) => assert_eq!(l, live.as_slice()),
+            Source::Missing(m) => panic!("{m}"),
+        }
+        assert!(screen(&app, 120, 30).contains("all good"));
+    }
+
+    #[test]
+    fn a_run_from_disk_its_missing_files_and_a_row_that_never_ran() {
+        let mut app = history_app("h-disk");
+        let dir = app.st.as_ref().unwrap().dir();
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        std::fs::write(dir.join("reports/r1p0-design.md"), "## Design\nthe design doc is in docs/x.md\n").unwrap();
+        std::fs::write(dir.join("reports/r1p0-design.stderr.log"), "slow network\n").unwrap();
+        app.pick("design".into());
+        let s = screen(&app, 120, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        for needle in ["design · pass 0 · claude", "from disk", "the design doc is in docs/x.md", "stderr: slow network"] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
+
+        let mut app = history_app("h-gone");
+        app.pick("design".into());
+        assert!(screen(&app, 120, 30).contains("files missing: reports/r1p0-design.md"));
+        let mut never = history_app("h-gone");
+        never.pick("implement".into());
+        let s = screen(&never, 120, 30);
+        assert!(s.contains("No output yet: implement hasn't run.") && s.contains("viewing history"), "{s}");
+        for w in [1, 30, 59, 60, 61, 80, 300] {
+            for h in [1, 8, 14, 15, 16, 24, 80] {
+                screen(&app, w, h);
+                screen(&never, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn a_parallel_run_shows_side_by_side() {
+        let mut app = history_app("h-final");
+        let mut st = app.st.clone().unwrap();
+        st.runs.push(step_run("final", 2, &[("r1p2-test-final", "claude"), ("r1p2-review-final", "codex")]));
+        app.msg(Msg::State(Box::new(st)));
+        app.msg(Msg::AgentEnd { label: "r1p2-review-pass".into(), secs: 9, ok: true, usage: None });
+        ran(&mut app, "r1p2-test-final", "claude", &["final tests pass"], true);
+        ran(&mut app, "r1p2-review-final", "codex", &["final review clean"], false);
+        app.pick("final".into());
+        let s = screen(&app, 120, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        let title = s.lines().nth(2).unwrap();
+        assert!(title.contains("final check · pass 2 · claude") && title.contains("final check · pass 2 · codex"), "{s}");
+        let (left, right) = (rect_of(&app, Region::Agent(0)), rect_of(&app, Region::Agent(1)));
+        assert!(left.right() < right.x && left.y == right.y, "{left:?} {right:?}");
+        let buf = frame(&app, 120, 30);
+        assert_eq!(selection_text(&buf, &[(right.y, right.x, right.right() - 1)]), "final review clean");
+        assert_eq!(selection_text(&buf, &[(left.y, left.x, left.right() - 1)]), "final tests pass");
+    }
+
+    #[test]
+    fn the_state_tab_lists_messages_newest_first_and_the_footer_flashes_titles() {
+        let mut app = populated();
+        app.msg(Msg::Panel("Acceptance".into(), "is it done?\nsecond line".into()));
+        app.msg(Msg::Log(Level::Warn, "knowledge base unavailable".into()));
+        let s = screen(&app, 120, 30);
+        assert!(s.lines().last().unwrap().contains("knowledge base unavailable"), "{s}");
+        assert!(s.contains("1 Criteria & proof") && s.contains("4 State") && !s.contains("Log"), "{s}");
+        key(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.tab, 3);
+        let text = app.tab_lines().into_iter().map(|l| l.0).collect::<Vec<_>>();
+        let at = |needle: &str| text.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle:?} in {text:#?}"));
+        assert_eq!(text[0], "Messages");
+        assert!(at("! knowledge base unavailable") < at("▶ Acceptance") && at("▶ Acceptance") < at("is it done?"), "{text:#?}");
+        assert!(at("second line") < at("▶ review (pass) → codex") && at("build pass 2: fixed") < at("▶ review (pass)"));
+        assert!(at("▶ review (pass)") < at("# "), "the state file follows");
+        key(&mut app, KeyCode::Char('5'));
+        assert_eq!(app.tab, 3, "no fifth tab");
+    }
+
+    #[test]
+    fn number_keys_pick_the_four_tabs_and_step_titles_flash_but_info_does_not() {
+        let mut app = populated();
+        for (k, want) in [('2', 1), ('3', 2), ('1', 0), ('4', 3)] {
+            key(&mut app, KeyCode::Char(k));
+            assert_eq!(app.tab, want, "key {k}");
+        }
+        app.msg(Msg::Log(Level::Step, "review (pass) → codex".into()));
+        assert!(screen(&app, 120, 30).lines().last().unwrap().contains("review (pass) → codex"));
+        app.msg(Msg::Log(Level::Info, "build pass 3: fixed; src/a.rs".into()));
+        let s = screen(&app, 120, 30);
+        let foot = s.lines().last().unwrap();
+        assert!(foot.contains("review (pass) → codex") && !foot.contains("build pass 3"), "{s}");
+    }
+
+    #[test]
+    fn a_later_rounds_run_names_its_round() {
+        let mut app = history_app("h-round");
+        let mut st = app.st.clone().unwrap();
+        st.runs.push(StepRun { round: 2, ..step_run("test", 1, &[("r2p1-test-area", "claude")]) });
+        app.msg(Msg::State(Box::new(st)));
+        ran(&mut app, "r2p1-test-area", "claude", &["round two tests"], true);
+        app.pick("test".into());
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("test · round 2 · pass 1 · claude") && s.contains("round two tests"), "{s}");
+        assert!(s.lines().nth(row_y(&s, "test") as usize).unwrap().contains("3/3"), "{s}");
+        // Back across the round, to round 1's pass 2: no round in its title.
+        key(&mut app, KeyCode::Char('['));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("test · pass 2 · claude") && !s.contains("round 2 ·"), "{s}");
+    }
+
+    #[test]
+    fn clicks_in_the_pipeline_pick_rows_and_select_nothing() {
+        let mut app = history_app("h-mouse");
+        let s = screen(&app, 120, 30);
+        let pipe = rect_of(&app, Region::Pipeline);
+        let test = row_y(&s, "test");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), pipe.x + 3, test);
+        assert!(app.focus == Focus::Pipeline && app.selection.get().is_none());
+        assert_eq!(pinned(&app), Some(("test".into(), Some(4))));
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), pipe.x + 3, test);
+        assert!(app.copied.is_none());
+        // The build loop row, the blank first line and below the rows change nothing.
+        let s = screen(&app, 120, 30);
+        for y in [row_y(&s, "loop"), pipe.y, pipe.bottom() - 1] {
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), pipe.x + 3, y);
+            assert_eq!(pinned(&app), Some(("test".into(), Some(4))), "at y {y}");
+        }
+        // The wheel over the pipeline does nothing.
+        mouse(&mut app, MouseEventKind::ScrollUp, pipe.x + 3, test);
+        assert_eq!((app.agent_scroll, app.tab_scroll), (0, 0));
+        // A history pane takes drags and the wheel as the live one does.
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x, r.y), (r.x + 30, r.y));
+        assert_eq!(app.copied.as_deref(), Some("pass two ok"));
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert_eq!(app.agent_scroll, 3);
+    }
+
+    #[test]
+    fn a_new_workflow_drops_the_old_ones_panes() {
+        let mut app = history_app("h-old");
+        app.msg(Msg::AgentEnd { label: "r1p2-review-pass".into(), secs: 9, ok: true, usage: None });
+        app.msg(Msg::Workflow(true));
+        let mut st = populated().st.unwrap();
+        st.slug = "h-new".into();
+        st.project = PathBuf::from("/tmp/scarn-history-tests");
+        st.at = Pos::Environment;
+        st.runs = vec![step_run("triage", 0, &[("r1p0-triage", "claude")])];
+        app.msg(Msg::State(Box::new(st)));
+        app.pick("triage".into());
+        let s = screen(&app, 120, 30);
+        assert!(!s.contains("triage looked around") && s.contains("files missing: reports/r1p0-triage.md"), "{s}");
+    }
+
+    // ---------------------------------------------- prompt history, scrollbars
+
+    fn send(app: &mut App, text: &str) {
+        type_in(app, text);
+        key(app, KeyCode::Enter);
+    }
+
+    /// What the Message box shows: the text before the `▏` cursor, on the
+    /// box's last line.
+    fn message_box(s: &str) -> String {
+        let l = s.lines().rfind(|l| l.contains('▏')).unwrap_or_else(|| panic!("no Message box\n{s}"));
+        let before = &l[..l.find('▏').unwrap()];
+        before.rsplit("│ ").next().unwrap().to_string()
+    }
+
+    /// The symbols of column `x` over rows `ys`.
+    fn column(buf: &Buffer, x: u16, ys: std::ops::Range<u16>) -> String {
+        ys.map(|y| buf[(x, y)].symbol().to_string()).collect()
+    }
+
+    /// A bar over `col`: only track and thumb glyphs, the thumb at the bottom
+    /// when `end`, else at the top.
+    fn assert_bar(col: &str, end: bool, what: &str) {
+        assert!(col.chars().all(|c| c == '│' || c == '┃'), "{what}: {col:?}");
+        assert!(col.contains('│') && col.contains('┃'), "{what}: a thumb shorter than the bar: {col:?}");
+        if end {
+            assert!(col.ends_with('┃') && col.starts_with('│'), "{what} at the end: {col:?}");
+        } else {
+            assert!(col.starts_with('┃') && col.ends_with('│'), "{what} scrolled back: {col:?}");
+        }
+    }
+
+    fn lines(app: &mut App, label: &str, n: usize) {
+        for i in 1..=n {
+            app.msg(Msg::AgentLine { label: label.into(), line: format!("{label} line {i}") });
+        }
+    }
+
+    #[test]
+    fn arrows_walk_the_sent_prompts_in_the_message_box() {
+        let (mut app, rx) = idle_chat();
+        send(&mut app, "why does review run read-only?");
+        send(&mut app, "and the test step?");
+        assert_eq!((rx.try_recv().unwrap(), rx.try_recv().unwrap()), ("why does review run read-only?".into(), "and the test step?".into()));
+        assert_eq!(message_box(&screen(&app, 120, 30)), "");
+        let walk = [(KeyCode::Up, "and the test step?"), (KeyCode::Up, "why does review run read-only?"), (KeyCode::Up, "why does review run read-only?"), (KeyCode::Down, "and the test step?")];
+        for (k, want) in walk {
+            key(&mut app, k);
+            let s = screen(&app, 120, 30);
+            assert_eq!(message_box(&s), want, "after {k:?}\n{s}");
+        }
+
+        // The same in the chat pane over a running workflow.
+        key(&mut app, KeyCode::Down);
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        app.msg(Msg::AgentStart { label: "r1p2-review-pass".into(), agent: "codex".into() });
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.view == View::Workflow && app.chat_open);
+        assert_eq!(app.input, "");
+        for (k, want) in walk {
+            key(&mut app, k);
+            let s = screen(&app, 120, 30);
+            assert!(s.contains("read-only while the workflow runs"), "{s}");
+            assert_eq!(message_box(&s), want, "pane, after {k:?}\n{s}");
+        }
+        assert_eq!(app.agent_scroll, 0, "the arrows didn't reach the agent pane");
+    }
+
+    #[test]
+    fn down_past_the_newest_gives_the_draft_back() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "first");
+        send(&mut app, "second");
+        type_in(&mut app, "half a thought");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "second");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "second");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "half a thought");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "half a thought", "a further ↓ changes nothing");
+        // Nothing typed: ↓ past the newest empties the box.
+        app.input.clear();
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "second");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.chat_scroll), ("", 0));
+    }
+
+    #[test]
+    fn with_nothing_sent_the_arrows_change_nothing() {
+        let (mut app, _rx) = idle_chat();
+        for k in [KeyCode::Up, KeyCode::Down, KeyCode::Up, KeyCode::Up] {
+            key(&mut app, k);
+            assert_eq!((app.input.as_str(), app.chat_scroll), ("", 0), "empty, after {k:?}");
+        }
+        type_in(&mut app, "typed");
+        for k in [KeyCode::Up, KeyCode::Down, KeyCode::Down, KeyCode::Up] {
+            key(&mut app, k);
+            assert_eq!((app.input.as_str(), app.chat_scroll), ("typed", 0), "typed, after {k:?}");
+        }
+    }
+
+    #[test]
+    fn editing_a_recalled_prompt_ends_the_walk() {
+        let (mut app, rx) = idle_chat();
+        send(&mut app, "A prompt");
+        send(&mut app, "B prompt");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "B prompt");
+        type_in(&mut app, "x");
+        assert_eq!(app.input, "B promptx");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "B prompt", "the walk starts again from the newest");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "B promptx", "the edit is the new draft");
+        // Backspace and Shift-Enter are edits too.
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Backspace);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "B promp");
+        key(&mut app, KeyCode::Up);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "B prompt\n");
+        // Enter sends what a walk shows.
+        while rx.try_recv().is_ok() {}
+        app.input.clear();
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(rx.try_recv().unwrap(), "A prompt");
+        assert_eq!(app.input, "");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "A prompt", "the resent prompt is the newest");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "B prompt");
+    }
+
+    #[test]
+    fn what_goes_into_the_prompt_history() {
+        let (mut app, rx) = idle_chat();
+        let walk_back = |app: &mut App, n: usize| -> Vec<String> {
+            app.input.clear();
+            let mut seen = vec![];
+            for _ in 0..n {
+                key(app, KeyCode::Up);
+                seen.push(app.input.clone());
+            }
+            key(app, KeyCode::Down);
+            for _ in 0..n {
+                key(app, KeyCode::Down);
+            }
+            seen
+        };
+        // Slash commands, trimmed text, a repeat recalled once.
+        send(&mut app, "/kb on");
+        send(&mut app, "  how do cursors work?  ");
+        send(&mut app, "how do cursors work?");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec!["/kb on", "how do cursors work?", "how do cursors work?"]);
+        assert_eq!(walk_back(&mut app, 3), vec!["how do cursors work?", "/kb on", "/kb on"]);
+        // Refused while the agent answers: kept in the box, not recorded.
+        app.msg(Msg::AgentStart { label: "chat-1".into(), agent: "claude".into() });
+        send(&mut app, "and offsets?");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.input, "and offsets?");
+        app.msg(Msg::AgentEnd { label: "chat-1".into(), secs: 2, ok: true, usage: None });
+        assert_eq!(walk_back(&mut app, 2), vec!["how do cursors work?", "/kb on"]);
+        // `/clear` empties the conversation, not the history.
+        app.msg(Msg::ChatClear);
+        assert!(app.chat.is_empty());
+        assert_eq!(walk_back(&mut app, 2), vec!["how do cursors work?", "/kb on"]);
+    }
+
+    #[test]
+    fn page_keys_and_end_scroll_the_chat_and_the_arrows_dont() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "one");
+        send(&mut app, "two");
+        let steps = [
+            (KeyCode::PageUp, 15),
+            (KeyCode::Up, 15),
+            (KeyCode::PageUp, 30),
+            (KeyCode::Down, 30),
+            (KeyCode::Down, 30),
+            (KeyCode::PageDown, 15),
+            (KeyCode::PageDown, 0),
+            (KeyCode::PageDown, 0),
+            (KeyCode::PageUp, 15),
+            (KeyCode::PageUp, 30),
+            (KeyCode::End, 0),
+        ];
+        for (k, want) in steps {
+            key(&mut app, k);
+            assert_eq!(app.chat_scroll, want, "after {k:?}");
+        }
+    }
+
+    #[test]
+    fn in_the_workflow_view_the_arrows_still_scroll_the_focused_pane() {
+        // A chat session with a sent prompt, then a workflow: the workflow
+        // view's arrows scroll, they don't recall.
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "/run archive items");
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        app.msg(Msg::AgentStart { label: "r1p2-review-pass".into(), agent: "codex".into() });
+        lines(&mut app, "r1p2-review-pass", 40);
+        assert_eq!(app.view, View::Workflow);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.agent_scroll, 2);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.agent_scroll, 1);
+        key(&mut app, KeyCode::Char('f'));
+        assert!(app.focus == Focus::Tabs);
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.tab_scroll, app.agent_scroll), (1, 1));
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.tab_scroll, 0);
+        assert_eq!(app.input, "", "nothing recalled");
+    }
+
+    #[test]
+    fn chat_footers_name_history_and_page_scrolling() {
+        let foot = |app: &App| {
+            let s = screen(app, 160, 30);
+            s.lines().last().unwrap().to_string()
+        };
+        let (app, _rx) = idle_chat();
+        let mut with_state = idle_chat().0;
+        with_state.msg(Msg::State(Box::new(populated().st.unwrap())));
+        assert_eq!(with_state.view, View::Chat);
+        let mut pane = idle_chat().0;
+        pane.msg(Msg::Workflow(true));
+        pane.msg(Msg::State(Box::new(populated().st.unwrap())));
+        key(&mut pane, KeyCode::Char('c'));
+        assert!(pane.chat_open && pane.view == View::Workflow);
+        for (what, app) in [("chat view", &app), ("chat view with a workflow", &with_state), ("chat pane", &pane)] {
+            let f = foot(app);
+            assert!(f.contains("↑↓  history") && f.contains("PgUp PgDn  scroll"), "{what}: {f}");
+            assert!(!f.contains("↑↓ PgUp PgDn"), "{what}: {f}");
+        }
+        assert!(foot(&with_state).contains("Ctrl-W  workflow"));
+        assert!(foot(&pane).contains("Esc  close chat"));
+        // The workflow view keeps `↑↓` as scrolling.
+        key(&mut pane, KeyCode::Esc);
+        assert!(foot(&pane).contains("↑↓ PgUp PgDn  scroll"), "{}", foot(&pane));
+    }
+
+    #[test]
+    fn a_live_agent_pane_draws_a_scrollbar_on_its_right_border() {
+        let mut app = populated();
+        lines(&mut app, "r1p2-review-pass", 60);
+        let buf = frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        assert_bar(&column(&buf, r.right(), r.y..r.bottom()), true, "agent pane");
+        assert_eq!(buf[(r.right(), r.y - 1)].symbol(), "╮", "the corner stays");
+        assert_eq!(buf[(r.right(), r.bottom())].symbol(), "╯");
+        app.agent_scroll = 1000;
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, r.right(), r.y..r.bottom()), false, "agent pane");
+        // Focused: the thumb takes the accent; unfocused: muted.
+        assert_eq!(buf[(r.right(), r.y)].fg, app.accent);
+        app.focus = Focus::Tabs;
+        let buf = frame(&app, 120, 30);
+        assert_eq!(buf[(r.right(), r.y)].fg, c(MUTED));
+    }
+
+    #[test]
+    fn side_by_side_live_panes_each_draw_their_own_scrollbar() {
+        let mut app = populated();
+        app.msg(Msg::AgentEnd { label: "r1p2-review-pass".into(), secs: 9, ok: true, usage: None });
+        app.msg(Msg::AgentStart { label: "r1p2-test-final".into(), agent: "claude".into() });
+        app.msg(Msg::AgentStart { label: "r1p2-review-final".into(), agent: "codex".into() });
+        lines(&mut app, "r1p2-test-final", 60);
+        lines(&mut app, "r1p2-review-final", 60);
+        let buf = frame(&app, 120, 30);
+        let (left, right) = (rect_of(&app, Region::Agent(0)), rect_of(&app, Region::Agent(1)));
+        assert!(left.right() < right.x, "{left:?} {right:?}");
+        for r in [left, right] {
+            assert_bar(&column(&buf, r.right(), r.y..r.bottom()), true, &format!("pane at x {}", r.x));
+        }
+        app.agent_scroll = 1000;
+        let buf = frame(&app, 120, 30);
+        for r in [left, right] {
+            assert_bar(&column(&buf, r.right(), r.y..r.bottom()), false, &format!("pane at x {}", r.x));
+            assert_eq!(selection_text(&buf, &[(r.y, r.x, r.right() - 1)]).split(" line ").nth(1), Some("1"), "scrolled to the top");
+        }
+    }
+
+    #[test]
+    fn a_history_pane_from_disk_draws_a_scrollbar() {
+        let mut app = history_app("h-scrollbar");
+        let dir = app.st.as_ref().unwrap().dir();
+        std::fs::create_dir_all(dir.join("reports")).unwrap();
+        let report = (1..=60).map(|i| format!("design note {i}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("reports/r1p0-design.md"), report).unwrap();
+        app.pick("design".into());
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("from disk") && s.contains("design note 60"), "{s}");
+        let buf = frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        assert_bar(&column(&buf, r.right(), r.y..r.bottom()), true, "history pane");
+        app.agent_scroll = 1000;
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, r.right(), r.y..r.bottom()), false, "history pane");
+        assert_eq!(selection_text(&buf, &[(r.y, r.x, r.right() - 1)]), "design note 1");
+    }
+
+    #[test]
+    fn the_tab_content_draws_a_scrollbar_beside_its_rows_only() {
+        let mut app = populated();
+        app.tab = 3;
+        app.focus = Focus::Tabs;
+        frame(&app, 120, 30);
+        let t = rect_of(&app, Region::Tabs);
+        let max = app.tab_max.get();
+        assert!(max > 0, "the State tab must overflow");
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, t.right(), t.y..t.bottom()), false, "tab at the top");
+        assert_eq!(buf[(t.right(), t.y - 1)].symbol(), "│", "beside the tab bar: plain border");
+        app.tab_scroll = max;
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, t.right(), t.y..t.bottom()), true, "tab at the end");
+        assert_eq!(buf[(t.right(), t.y - 1)].symbol(), "│", "beside the tab bar: plain border");
+    }
+
+    #[test]
+    fn a_dialog_body_draws_a_scrollbar_beside_its_body_only() {
+        let mut app = populated();
+        let (tx, _rx) = mpsc::channel();
+        let body = (1..=40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        app.msg(Msg::Ask(Request::Choose { title: "t".into(), body, options: vec!["a".into(), "b".into()] }, tx));
+        frame(&app, 120, 30);
+        let d = rect_of(&app, Region::Dialog);
+        let x = d.right() + 1;
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, x, d.y..d.bottom()), false, "dialog at the top");
+        // The spacer and the two options below the body.
+        assert_eq!(column(&buf, x, d.bottom()..d.bottom() + 3), "│││", "beside the options: plain border");
+        if let Overlay::Modal(m) = &mut app.overlay {
+            m.body_scroll = m.body_max.get();
+        }
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, x, d.y..d.bottom()), true, "dialog at the end");
+        assert_eq!(column(&buf, x, d.bottom()..d.bottom() + 3), "│││");
+    }
+
+    #[test]
+    fn the_chat_conversation_draws_a_scrollbar() {
+        let mut app = chatting();
+        for i in 1..=20 {
+            app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: format!("question {i}") });
+        }
+        let buf = frame(&app, 120, 30);
+        let ch = rect_of(&app, Region::Chat);
+        // The conversation's inner rect sits 2 columns in from its border.
+        let x = ch.right() + 2;
+        assert_eq!(buf[(x, ch.y - 2)].symbol(), "╮");
+        assert_bar(&column(&buf, x, ch.y..ch.bottom()), true, "chat");
+        app.chat_scroll = 1000;
+        let buf = frame(&app, 120, 30);
+        assert_bar(&column(&buf, x, ch.y..ch.bottom()), false, "chat");
+        assert_eq!(buf[(x, ch.y)].fg, app.accent, "the chat is always focused");
+    }
+
+    #[test]
+    fn panes_whose_content_fits_draw_a_plain_border() {
+        let plain = |col: &str, what: &str| assert!(!col.is_empty() && col.chars().all(|c| c == '│'), "{what}: {col:?}");
+        // The workflow screen: four lines in the agent pane, the Decisions tab.
+        let mut app = populated();
+        app.tab = 1;
+        let buf = frame(&app, 120, 30);
+        let (r, t) = (rect_of(&app, Region::Agent(0)), rect_of(&app, Region::Tabs));
+        plain(&column(&buf, r.right(), r.y..r.bottom()), "agent pane");
+        plain(&column(&buf, t.right(), t.y..t.bottom()), "decisions tab");
+        assert!(!screen(&app, 120, 30).contains('┃'));
+        // No agent has run yet.
+        let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("No agent has run yet.") && !s.contains('┃'), "{s}");
+        let buf = frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        plain(&column(&buf, r.right(), r.y..r.bottom()), "empty agent pane");
+        // An empty chat, and a short one.
+        let (app, _rx) = idle_chat();
+        let buf = frame(&app, 120, 30);
+        let ch = rect_of(&app, Region::Chat);
+        plain(&column(&buf, ch.right() + 2, ch.y..ch.bottom()), "empty chat");
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "hello");
+        let buf = frame(&app, 120, 30);
+        plain(&column(&buf, ch.right() + 2, ch.y..ch.bottom()), "short chat");
+        // A dialog whose body fits.
+        let mut app = populated();
+        let (tx, _rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Choose { title: "t".into(), body: "one\ntwo".into(), options: vec!["a".into(), "b".into()] }, tx));
+        assert!(!screen(&app, 120, 30).contains('┃'));
+    }
+
+    #[test]
+    fn a_drag_past_a_scrolled_agent_panes_border_copies_only_its_text() {
+        let mut app = populated();
+        lines(&mut app, "r1p2-review-pass", 60);
+        app.agent_scroll = 10;
+        let buf = frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        assert!(column(&buf, r.right(), r.y..r.bottom()).contains('┃'), "a bar is drawn");
+        drag(&mut app, (r.x, r.y), (r.right() + 6, r.y + 2));
+        // 64 lines (populated's 4, then 60), `h` shown, 10 back from the end.
+        let top = 64 - r.height as usize - 10;
+        let want = (top..top + 3).map(|i| format!("r1p2-review-pass line {}", i - 3)).collect::<Vec<_>>().join("\n");
+        let copied = app.copied.clone().unwrap();
+        assert_eq!(copied, want);
+        assert!(!copied.contains('┃') && !copied.contains('│'), "{copied:?}");
+    }
+
+    #[test]
+    fn a_drag_past_the_chat_border_copies_only_the_conversation() {
+        let mut app = chatting();
+        for i in 1..=20 {
+            app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: format!("question {i}") });
+        }
+        app.chat_scroll = 6;
+        let buf = frame(&app, 120, 30);
+        let ch = rect_of(&app, Region::Chat);
+        assert!(column(&buf, ch.right() + 2, ch.y..ch.bottom()).contains('┃'), "a bar is drawn");
+        drag(&mut app, (ch.x, ch.y), (ch.right() + 8, ch.y + 3));
+        let want = selection_text(&buf, &(ch.y..ch.y + 4).map(|y| (y, ch.x, ch.right() - 1)).collect::<Vec<_>>());
+        let copied = app.copied.clone().unwrap();
+        assert_eq!(copied, want);
+        assert!(copied.contains("question"), "{copied:?}");
+        assert!(!copied.contains('┃') && !copied.contains('│'), "{copied:?}");
+    }
+
+    #[test]
+    fn a_scrollbar_doesnt_change_the_wrap_width() {
+        let mut app = populated();
+        lines(&mut app, "r1p2-review-pass", 40);
+        app.msg(Msg::AgentLine { label: "r1p2-review-pass".into(), line: "x".repeat(300) });
+        let buf = frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        let last = r.bottom() - 1;
+        // 300 columns over the full inner width: the last row is the remainder.
+        let full = r.width as usize;
+        let rows: Vec<String> = (r.y..r.bottom()).map(|y| selection_text(&buf, &[(y, r.x, r.right() - 1)])).collect();
+        let xs: Vec<&String> = rows.iter().filter(|l| l.chars().all(|c| c == 'x')).collect();
+        assert_eq!(xs.iter().map(|l| l.len()).sum::<usize>(), 300, "{rows:#?}");
+        assert!(xs.iter().rev().skip(1).all(|l| l.len() == full), "every row but the last is full width: {rows:#?}");
+        assert_eq!(rows.last().unwrap().len(), 300 % full);
+        assert!(column(&buf, r.right(), r.y..r.bottom()).contains('┃') && buf[(r.right(), last)].symbol() == "┃", "the bar is shown");
     }
 }

@@ -3,6 +3,7 @@
 //! engine calls the free functions below and never prints on its own.
 
 mod dashboard;
+mod history;
 mod simple;
 pub mod theme;
 
@@ -183,10 +184,22 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
-/// A finished run's spend for its log line: `, $0.12, 340.2k tokens (335.0k in, 5.2k out)`.
+/// A finished run's spend for its log line:
+/// `, $0.12, 340.2k tokens (14 in, 11.1k cache write, 257.0k cache read, 4.1k out)`.
+/// `in` is uncached input only; cache reads are the context re-read each turn.
 fn spend(usage: Option<Usage>) -> String {
     usage
-        .map(|u| format!(", ${:.2}, {} tokens ({} in, {} out)", u.cost, tokens(u.tokens()), tokens(u.prompt()), tokens(u.output)))
+        .map(|u| {
+            format!(
+                ", ${:.2}, {} tokens ({} in, {} cache write, {} cache read, {} out)",
+                u.cost,
+                tokens(u.tokens()),
+                tokens(u.input),
+                tokens(u.cache_write),
+                tokens(u.cache_read),
+                tokens(u.output)
+            )
+        })
         .unwrap_or_default()
 }
 pub fn state(st: &State) {

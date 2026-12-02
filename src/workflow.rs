@@ -21,7 +21,7 @@ use crate::git;
 use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
 use crate::results::*;
-use crate::state::{Held, Pos, ProofLine, Session, State, project_dir};
+use crate::state::{Held, Pos, ProofLine, RunAgent, Session, State, StepRun, project_dir};
 use crate::ui::{self, Paused};
 use defs::{Contract, Entry, Layers, OnMax, Workflow};
 
@@ -477,10 +477,7 @@ impl Engine {
             st.profile.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(not written yet)".into()),
         );
         put("start", st.start.clone());
-        put(
-            "excluded",
-            if st.excluded.is_empty() { "none".into() } else { st.excluded.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ") },
-        );
+        put("excluded", st.excluded_list(true));
         put("request", st.request.clone());
         put("kind", st.workflow.as_ref().map(|w| w.name.clone()).unwrap_or_else(|| "not decided".into()));
         put("round", st.round.to_string());
@@ -603,6 +600,19 @@ impl Engine {
         })
     }
 
+    /// Writes the run into the state's index, under the row the work is
+    /// at, right before its agents start; the dashboard's history reads it.
+    /// It's saved with the rest of the state at the end of the step.
+    fn record(&mut self, agents: &[&Prepared]) {
+        if agents.is_empty() {
+            return;
+        }
+        let step = self.st.row_key(self.st.at);
+        let agents = agents.iter().map(|p| RunAgent { name: p.name.clone(), agent: p.agent_name.clone() }).collect();
+        self.st.runs.push(StepRun { step, round: self.st.round, pass: self.st.build_pass, agents });
+        ui::state(&self.st);
+    }
+
     /// Runs the step; a kept session that's gone (expired, or the agent's
     /// history was cleared) falls back to a fresh one.
     fn execute(&self, p: &Prepared) -> Result<RunOutput> {
@@ -634,6 +644,7 @@ impl Engine {
                 if req.mode.is_empty() { String::new() } else { format!(" ({})", req.mode) },
                 p.agent_name
             ));
+            self.record(&[&p]);
             let out = match self.execute(&p) {
                 Ok(o) => {
                     if let (Some(key), Some(id)) = (&req.session, o.session_id) {
@@ -1190,6 +1201,7 @@ impl Engine {
             .flatten()
             .collect();
         ui::step(&format!("final check: {}{}", parts.join(", "), if parts.len() > 1 { " (in parallel)" } else { "" }));
+        self.record(&[test.as_ref(), review.as_ref()].into_iter().flatten().collect::<Vec<_>>());
         let (t_out, r_out) = std::thread::scope(|sc| {
             let t = test.as_ref().map(|p| sc.spawn(|| self.execute(p)));
             let r = review.as_ref().map(|p| sc.spawn(|| self.execute(p)));

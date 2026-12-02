@@ -6,12 +6,12 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::agent;
+use crate::agent::{self, Usage};
 use crate::config::{BUILTIN_STEPS, Config};
 use crate::git;
 use crate::kb;
 use crate::state::State;
-use crate::ui::{BOLD, DIM, GREEN, RED, RESET};
+use crate::ui::{BOLD, DIM, GREEN, RED, RESET, tokens};
 use crate::workflow::defs::{self, Layers};
 
 /// A report without its colours, for the chat. Line by line: `strip_ansi`
@@ -29,17 +29,65 @@ pub fn list(root: &Path) -> String {
     all.iter()
         .map(|s| {
             format!(
-                "{BOLD}{}{RESET}  {}  next: {}  round {} pass {}\n  {DIM}{}{RESET}",
+                "{BOLD}{}{RESET}  {}  next: {}  round {} pass {}  {}\n  {DIM}{}{RESET}",
                 s.slug,
                 s.workflow_name(),
                 s.position(),
                 s.round,
                 s.build_pass,
+                spend(&s.spent()),
                 s.log.last().map(String::as_str).unwrap_or("")
             )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn spend(u: &Usage) -> String {
+    format!("${:.2} · {} tok", u.cost, tokens(u.tokens()))
+}
+
+/// Where a work stands, for the workflows page: `done`, or the step it
+/// continues at.
+pub fn status(s: &State) -> String {
+    if s.is_done() { "done".into() } else { format!("at {}", s.position()) }
+}
+
+/// The workflows page's rows, one per work, in columns that need no header:
+/// `fix-login  at review  bug  $1.23  340.2k tok  2026-11-30 14:02`.
+pub fn work_rows(all: &[(State, Usage)]) -> Vec<String> {
+    const MAX_SLUG: usize = 40;
+    let cut = |s: &str| if s.chars().count() > MAX_SLUG { format!("{}…", s.chars().take(MAX_SLUG - 1).collect::<String>()) } else { s.to_string() };
+    let width = |f: &dyn Fn(&(State, Usage)) -> String| all.iter().map(|w| f(w).chars().count()).max().unwrap_or(0);
+    let slug = |(s, _): &(State, Usage)| cut(&s.slug);
+    let at = |(s, _): &(State, Usage)| status(s);
+    let flow = |(s, _): &(State, Usage)| s.workflow_name().to_string();
+    let cost = |(_, u): &(State, Usage)| format!("${:.2}", u.cost);
+    let tok = |(_, u): &(State, Usage)| format!("{} tok", tokens(u.tokens()));
+    let (ws, wa, wf, wc, wt) = (width(&slug), width(&at), width(&flow), width(&cost), width(&tok));
+    all.iter()
+        .map(|w| format!("{:<ws$}  {:<wa$}  {:<wf$}  {:>wc$}  {:>wt$}  {}", slug(w), at(w), flow(w), cost(w), tok(w), w.0.created))
+        .collect()
+}
+
+/// A work's details, above the page's actions for it.
+pub fn work_details(s: &State, u: &Usage) -> String {
+    format!(
+        "{}\n\nWorkflow  {}\nStatus    {}, round {} pass {}\nStarted   {}\nSpent     ${:.2}, {} tokens ({} in, {} cache write, {} cache read, {} out)\nLast      {}",
+        s.request,
+        s.workflow_name(),
+        status(s),
+        s.round,
+        s.build_pass,
+        s.created,
+        u.cost,
+        tokens(u.tokens()),
+        tokens(u.input),
+        tokens(u.cache_write),
+        tokens(u.cache_read),
+        tokens(u.output),
+        s.log.last().map(String::as_str).unwrap_or("-")
+    )
 }
 
 /// Git, config, the agent of every step, workflows and knowledge bases.
@@ -119,6 +167,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn work_rows_line_up_without_a_header() {
+        let st = |slug: &str, done: bool| State {
+            slug: slug.into(),
+            created: "2026-11-30 14:02".into(),
+            at: if done { crate::state::Pos::Done } else { crate::state::Pos::Triage },
+            ..Default::default()
+        };
+        let long = "a".repeat(60);
+        let rows = work_rows(&[
+            (st("fix-login", false), Usage { cost: 1.234, cache_read: 340_000, output: 200, ..Default::default() }),
+            (st("x", true), Usage::default()),
+            (st(&long, true), Usage::default()),
+        ]);
+        let slug = format!("{}…", "a".repeat(39));
+        assert_eq!(rows, [
+            format!("{:<40}  at triage  -  $1.23  340.2k tok  2026-11-30 14:02", "fix-login"),
+            format!("{:<40}  done       -  $0.00       0 tok  2026-11-30 14:02", "x"),
+            format!("{slug}  done       -  $0.00       0 tok  2026-11-30 14:02"),
+        ]);
+    }
+
+    #[test]
     fn list_shows_each_works_slug_workflow_and_position() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().to_path_buf();
@@ -126,7 +196,7 @@ mod tests {
         let st = State { slug: "add-cursors".into(), request: "add cursors".into(), project: root.clone(), round: 1, ..Default::default() };
         st.save().unwrap();
         let out = plain(&list(&root));
-        assert_eq!(out.lines().collect::<Vec<_>>(), ["add-cursors  -  next: profile  round 1 pass 0", "  "], "{out}");
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["add-cursors  -  next: profile  round 1 pass 0  $0.00 · 0 tok", "  "], "{out}");
     }
 
     #[test]

@@ -17,7 +17,8 @@ scarn --ui simple run "…"          # line-by-line instead of the dashboard
 scarn doctor                       # git, config, agents on PATH, knowledge base
 scarn run "archived items should leave the default list"
 scarn resume [slug]                # continue after a pause or a crash
-scarn list | scarn drop <slug>
+scarn list | scarn drop <slug>     # list shows each work's cost and tokens
+scarn rename <slug> <new name>     # then: scarn resume <new-slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
 scarn config [--prompt triage.md | --step review | --workflow bug]
 ```
@@ -31,6 +32,7 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 |---|---|
 | `/run <request>` | start the workflow. The conversation so far goes into its `state.md` ("From the chat that started this"), so steps treat what you agreed as your decisions |
 | `/resume [slug]` | continue unfinished work |
+| `/work` | the workflows page: every workflow, newest first, with its status, cost and tokens, and the project's total. Pick one to see its details and resume, rename or delete it (also `/workflows`, `/w`). Cost comes from the Claude runs' saved streams, so agents that don't report cost count as $0. While a workflow runs, the list is printed and the actions wait until it's done or paused |
 | `/list` | this project's work, as `scarn list` shows it (also `/ls`) |
 | `/doctor` | check git, config, agents, workflows and the knowledge base, as `scarn doctor` does |
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
@@ -49,6 +51,9 @@ leave you can discard it instead, which deletes that folder.
 In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
 needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in
 others, such as GNOME Terminal or tmux without `extended-keys`, it sends like Enter.
+`↑` and `↓` recall the prompts sent before in this session, the way a shell does
+(`↓` past the newest gives back what you were typing); `PgUp`/`PgDn`, `End` and the
+wheel scroll the conversation.
 
 **Agent memory.** An agent can keep its own memory, outside what scarn sends it.
 Claude Code's auto memory is one example. An agent's `chat_args` are added to every
@@ -78,31 +83,48 @@ is only one stdin, so the chat waits until the workflow ends.
   - the pipeline, with the current step and the pass number
   - the agent's live output (Claude's tool calls as they happen, and two panes side by
     side during the parallel final check)
-  - tabs for the Log, Criteria & proof, Decisions, Knowledge sources and the raw State
+  - tabs for Criteria & proof, Decisions, Knowledge sources and the State; the State
+    tab starts with the engine's messages (step titles, warnings, gate panels), newest
+    first, and step titles and warnings also flash in the footer
   - a header with the running cost, the tokens used and a clock
 
   Questions and gates open as dialogs over the main panes, so the pipeline stays
-  visible. Keys: `Tab`/`←→` or `1`–`5` switch tabs, `f` switches focus, `↑↓ PgUp PgDn`
-  scroll, `End` follows the output again, and `q` quits (it stops the running agent,
-  and `scarn resume` re-runs the interrupted step). In a dialog: `↑↓` and `Enter`, or
-  a number. In a text field: `Enter` (multi-line: `Ctrl-S`) submits. `Ctrl-C` in a
-  dialog pauses.
+  visible. Keys: `Tab`/`←→` or `1`–`4` switch tabs, `f` moves focus (agent output →
+  tabs → pipeline), `↑↓ PgUp PgDn` scroll, `End` follows the output again, and `q`
+  quits (it stops the running agent, and `scarn resume` re-runs the interrupted step).
+  In a dialog: `↑↓` and `Enter`, or a number. In a text field: `Enter` (multi-line:
+  `Ctrl-S`) submits. `Ctrl-C` in a dialog pauses.
+
+  Any step that already ran can be read again. With the pipeline focused, `↑↓` (or
+  `k`/`j`) pick a row, and the agent area shows that row's newest run instead of the
+  live output; a click on a row does the same. `[` and `]` go to the row's older and
+  newer runs (earlier passes, retries, rounds; the row shows `2/3`), and `i` switches
+  between the run's output and the prompt it was given (in the live view, `i` pins the
+  live run). A step that starts meanwhile doesn't pull you away: `● review is
+  running` shows on the pane's border. `Esc` or `End` goes back to live. Runs of this
+  session show from memory; after `scarn resume`, earlier runs are read back from the
+  work dir (the saved stream, else the report). The Log tab is gone: the pipeline's
+  history replaces it.
 
   The mouse works inside the panes. Drag to select text: the selection stays inside
   the pane where you started, and releasing the button copies it to the clipboard
   (`copied N lines` shows in the footer). Click a pane to focus it, and use the wheel
-  to scroll the pane under the pointer. The copy uses the terminal's OSC 52 escape, so
+  to scroll the pane under the pointer. A pane whose text doesn't fit shows a
+  scrollbar on its right border. A click on a pipeline row picks it (see
+  above); the pipeline doesn't select or scroll. The copy uses the terminal's OSC 52 escape, so
   it also works over SSH. In tmux, set `set -g set-clipboard on` first. For the
   terminal's own selection, hold Shift (Option in iTerm2) while you drag, or set
   `mouse = false` under `[ui.dashboard]`, for example in macOS Terminal.app, which has
-  no OSC 52.
+  no OSC 52. Without the mouse, a terminal that turns the wheel into arrow keys walks
+  the prompt history when you scroll over the chat; use `PgUp`/`PgDn` there.
 - **Simple** (`--ui simple`, the default when stdin or stdout isn't a terminal) prints
   line by line and reads numbered answers, so it works in scripts and CI.
   `SCARN_UI=simple` sets it permanently.
 
 Both can be configured in `[ui]` (see `scarn.example.toml`):
 - for the dashboard: the sidebar width, how much space goes to agent output versus the
-  tabs, which tab it opens on, the accent colour, whether to show the cost, how much
+  tabs, which tab it opens on (`proof` by default; the old `log` still works and opens
+  `proof`), the accent colour, whether to show the cost, how much
   agent activity to stream, and whether it handles the mouse (`mouse = false` gives
   the terminal's own selection and wheel back)
 - for the simple interface: full output, only the last lines, or none, and colours on

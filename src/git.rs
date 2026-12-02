@@ -35,9 +35,11 @@ pub fn head(root: &Path) -> Result<String> {
     git(root, &["rev-parse", "HEAD"]).context("the repository needs at least one commit")
 }
 
-/// Changed, staged and untracked (not ignored) paths.
+/// Changed, staged and untracked (not ignored) paths. An untracked folder is
+/// one entry (`target/`), not every file in it: a build folder the repo
+/// forgot to ignore would otherwise be thousands of paths.
 pub fn dirty(root: &Path) -> Result<Vec<String>> {
-    let out = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    let out = git(root, &["status", "--porcelain", "--untracked-files=normal"])?;
     Ok(out
         .lines()
         .filter(|l| l.len() > 3)
@@ -46,6 +48,36 @@ pub fn dirty(root: &Path) -> Result<Vec<String>> {
             p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"').to_string()
         })
         .collect())
+}
+
+/// The paths in `paths` that git now ignores (tracked files never are).
+pub fn ignored(root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    use std::io::Write;
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "--stdin", "-z"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("running git")?;
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().context("running git")?;
+    writer.join().expect("stdin writer").context("writing to git check-ignore")?;
+    // 0: some ignored, 1: none ignored, anything else is an error.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        bail!("git check-ignore: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
 }
 
 pub fn is_ancestor(root: &Path, commit: &str) -> bool {
@@ -109,4 +141,39 @@ pub fn worktree_remove(root: &Path, path: &Path) {
 /// `path` relative to the git root, if it's inside it.
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
     path.strip_prefix(root).ok().map(|p| p.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dirty_lists_an_untracked_folder_once() {
+        let dir = repo();
+        let build = dir.path().join("target/debug/deps");
+        std::fs::create_dir_all(&build).unwrap();
+        for i in 0..20 {
+            std::fs::write(build.join(format!("f{i}")), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("notes.md"), "x").unwrap();
+        let mut d = dirty(dir.path()).unwrap();
+        d.sort();
+        assert_eq!(d, ["notes.md", "target/"]);
+    }
+
+    #[test]
+    fn ignored_names_only_the_ignored_paths() {
+        let dir = repo();
+        std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
+        let paths: Vec<String> = ["target/", "target/debug/x", "src/main.rs", "notes.md"].map(String::from).into();
+        assert_eq!(ignored(dir.path(), &paths).unwrap(), ["target/", "target/debug/x"]);
+        assert!(ignored(dir.path(), &["src/main.rs".to_string()]).unwrap().is_empty());
+        assert!(ignored(dir.path(), &[]).unwrap().is_empty());
+    }
 }
