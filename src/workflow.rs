@@ -15,13 +15,13 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::agent::{self, Invocation};
+use crate::agent::{self, Invocation, NoSession, RunOutput};
 use crate::config::{AgentConfig, Config};
 use crate::git;
 use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
 use crate::results::*;
-use crate::state::{Held, Pos, ProofLine, State, project_dir};
+use crate::state::{Held, Pos, ProofLine, Session, State, project_dir};
 use crate::ui::{self, Paused};
 use defs::{Contract, Entry, Layers, OnMax, Workflow};
 
@@ -41,9 +41,9 @@ macro_rules! line {
     ($buf:expr, $($t:tt)*) => {{ let _ = writeln!($buf, $($t)*); }};
 }
 
-/// Runs one prepared step and returns the agent's output: `agent::run`,
+/// Runs one prepared step and returns the agent's output: `agent::run_full`,
 /// or a script in the engine tests.
-type Runner = dyn Fn(&Prepared) -> Result<String> + Send + Sync;
+type Runner = dyn Fn(&Prepared) -> Result<RunOutput> + Send + Sync;
 
 pub struct Engine {
     pub cfg: Config,
@@ -72,6 +72,9 @@ struct Req {
     kb: bool,
     /// What this run must address, shown at the top of the prompt.
     feedback: Vec<String>,
+    /// Continue the session kept under this key in `State::sessions`, and
+    /// keep this run's there.
+    session: Option<String>,
 }
 
 impl Req {
@@ -91,8 +94,13 @@ impl Req {
         self.feedback = f;
         self
     }
+    fn session(mut self, key: &str) -> Req {
+        self.session = Some(key.into());
+        self
+    }
 }
 
+#[derive(Clone)]
 struct Prepared {
     // Read by the engine tests' scripted runner.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -107,6 +115,8 @@ struct Prepared {
     report: PathBuf,
     readonly: bool,
     cwd: PathBuf,
+    /// Resumes the agent's earlier session; empty for a fresh one.
+    extra_args: Vec<String>,
 }
 
 /// What an entry's run means for the route.
@@ -118,8 +128,8 @@ enum Flow {
     Goto(Pos),
 }
 
-fn run_agent(p: &Prepared) -> Result<String> {
-    agent::run(&Invocation {
+fn run_agent(p: &Prepared) -> Result<RunOutput> {
+    agent::run_full(&Invocation {
         agent_name: &p.agent_name,
         agent: &p.agent,
         prompt: &p.prompt,
@@ -128,7 +138,7 @@ fn run_agent(p: &Prepared) -> Result<String> {
         cwd: &p.cwd,
         readonly: p.readonly,
         label: &p.name,
-        extra_args: &[],
+        extra_args: &p.extra_args,
     })
 }
 
@@ -400,6 +410,7 @@ impl Engine {
                 self.st.held = None;
                 // A new approach: its loops start from zero.
                 self.st.loops.clear();
+                self.st.sessions.clear();
                 self.st.decisions.push(format!("{key} limit reached: back to {id}"));
                 self.log(format!("{key}: limit reached, back to {id}"));
                 Ok(Pos::Entry(g))
@@ -445,6 +456,7 @@ impl Engine {
         self.st.workflow = Some(w);
         self.st.loops.clear();
         self.st.loop_allowance.clear();
+        self.st.sessions.clear();
         self.st.held = None;
         self.start()
     }
@@ -498,6 +510,7 @@ impl Engine {
             readonly: false,
             kb: self.cfg.builtin_kb(step),
             feedback: vec![],
+            session: None,
         })
     }
 
@@ -516,6 +529,7 @@ impl Engine {
             readonly: e.readonly,
             kb: e.kb,
             feedback: vec![],
+            session: None,
         })
     }
 
@@ -543,12 +557,26 @@ impl Engine {
         for (k, v) in &req.vars {
             vars.insert(k.to_string(), v.clone());
         }
+        let kept = req.session.as_ref().and_then(|k| self.st.sessions.get(k)).filter(|s| s.agent == agent_name);
+        let extra_args: Vec<String> = match (kept, &agent.resume) {
+            (Some(s), Some(args)) => args.iter().map(|a| a.replace("{session_id}", &s.id)).collect(),
+            _ => vec![],
+        };
+        let mut feedback = req.feedback.clone();
+        if !extra_args.is_empty() {
+            feedback.insert(
+                0,
+                "This session did the previous run of this step. Other steps ran since and may have changed or added files \
+                 (tests, for one): check `git status`, and re-read a file before you edit it."
+                    .into(),
+            );
+        }
         vars.insert(
             "feedback".into(),
-            if req.feedback.is_empty() {
+            if feedback.is_empty() {
                 String::new()
             } else {
-                format!("\n## What to address in this run\n\n{}\n", req.feedback.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"))
+                format!("\n## What to address in this run\n\n{}\n", feedback.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"))
             },
         );
         vars.insert("schema".into(), req.schema.to_string());
@@ -570,12 +598,21 @@ impl Engine {
             report: dir.join("reports").join(format!("{name}.md")),
             readonly: req.readonly,
             cwd: self.root().to_path_buf(),
+            extra_args,
             name,
         })
     }
 
-    fn execute(&self, p: &Prepared) -> Result<String> {
-        (self.runner)(p)
+    /// Runs the step; a kept session that's gone (expired, or the agent's
+    /// history was cleared) falls back to a fresh one.
+    fn execute(&self, p: &Prepared) -> Result<RunOutput> {
+        match (self.runner)(p) {
+            Err(e) if !p.extra_args.is_empty() && e.downcast_ref::<NoSession>().is_some() => {
+                ui::warn(&format!("{}: couldn't continue its earlier session ({e:#}); starting a new one", p.name));
+                (self.runner)(&Prepared { extra_args: vec![], ..p.clone() })
+            }
+            r => r,
+        }
     }
 
     fn parse_out<T: DeserializeOwned + Serialize + HasCommon>(p: &Prepared, out: &str) -> Result<T> {
@@ -598,8 +635,17 @@ impl Engine {
                 p.agent_name
             ));
             let out = match self.execute(&p) {
-                Ok(o) => o,
+                Ok(o) => {
+                    if let (Some(key), Some(id)) = (&req.session, o.session_id) {
+                        self.st.sessions.insert(key.clone(), Session { agent: p.agent_name.clone(), id });
+                    }
+                    o.report
+                }
                 Err(e) => {
+                    // Whatever the session holds now, don't build on it.
+                    if let Some(key) = &req.session {
+                        self.st.sessions.remove(key);
+                    }
                     ui::warn(&format!("{} failed", p.name));
                     let body = format!("{e:#}\n\nPrompt: {}\nOutput: {}", p.prompt_file.display(), p.report.display());
                     match ui::choose_in("The agent failed", &body, &["Run it again", "Pause"])? {
@@ -953,7 +999,7 @@ impl Engine {
         self.save()?;
         let mut feedback = self.st.pending.clone();
         feedback.extend(extra.iter().cloned());
-        let req = self.entry_req(e, SCHEMA_IMPLEMENT)?.feedback(feedback);
+        let req = self.entry_req(e, SCHEMA_IMPLEMENT)?.feedback(feedback).session(&e.id);
         let (r, _) = self.invoke::<ImplementResult>(req)?;
         if let Some(p) = self.escalated(&r.common)? {
             return Ok(Flow::Goto(p));
@@ -1153,14 +1199,14 @@ impl Engine {
         // Anything that failed, didn't parse or has questions runs again on
         // its own, where the usual retry and ask handling applies.
         let t: Option<TestResult> = match (&te, &test, t_out) {
-            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<TestResult>(p, &o)) {
+            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<TestResult>(p, &o.report)) {
                 Ok(t) if t.common.asks.is_empty() => t,
                 _ => self.invoke::<TestResult>(self.test_req(e, "final")?)?.0,
             }),
             _ => None,
         };
         let r: Option<(ReviewResult, PathBuf)> = match (&re, &review, r_out) {
-            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<ReviewResult>(p, &o)) {
+            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<ReviewResult>(p, &o.report)) {
                 Ok(r) if r.common.asks.is_empty() => (r, p.report.clone()),
                 _ => self.invoke::<ReviewResult>(self.review_req(e, "final", &s)?)?,
             }),
@@ -1349,6 +1395,7 @@ impl Engine {
         // A new round: every loop counter starts again.
         self.st.loops.clear();
         self.st.loop_allowance.clear();
+        self.st.sessions.clear();
         self.st.pending = vec![format!("Acceptance (round {}) sent back: {f}", self.st.round - 1)];
         self.st.decisions.push(format!("Acceptance round {} rejected: {f}", self.st.round - 1));
         self.log(format!("acceptance rejected, back to {}: {f}", back.id));

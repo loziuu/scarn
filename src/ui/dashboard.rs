@@ -24,6 +24,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Ta
 use ratatui::Frame;
 
 use super::{Frontend, Paused, strip_ansi};
+use crate::agent::Usage;
 use crate::config::{DashboardConfig, ToolCalls};
 use crate::results::Ask;
 use crate::state::{Pos, State};
@@ -57,7 +58,7 @@ enum Msg {
     Panel(String, String),
     AgentStart { label: String, agent: String },
     AgentLine { label: String, line: String },
-    AgentEnd { label: String, secs: u64, ok: bool, cost: Option<f64> },
+    AgentEnd { label: String, secs: u64, ok: bool, usage: Option<Usage> },
     State(Box<State>),
     Ask(Request, Sender<Reply>),
     Finish { outcome: String, ok: bool, done: Sender<()> },
@@ -209,8 +210,8 @@ impl Frontend for Dashboard {
     fn agent_line(&self, label: &str, line: &str) {
         self.send(Msg::AgentLine { label: label.into(), line: line.into() })
     }
-    fn agent_finished(&self, label: &str, secs: u64, ok: bool, cost: Option<f64>) {
-        self.send(Msg::AgentEnd { label: label.into(), secs, ok, cost })
+    fn agent_finished(&self, label: &str, secs: u64, ok: bool, usage: Option<Usage>) {
+        self.send(Msg::AgentEnd { label: label.into(), secs, ok, usage })
     }
     fn state(&self, st: &State) {
         self.send(Msg::State(Box::new(st.clone())))
@@ -366,7 +367,8 @@ struct App {
     st: Option<State>,
     log: Vec<(Level, String, String)>,
     agents: Vec<AgentPane>,
-    cost: f64,
+    /// Everything the agents spent in this session of scarn.
+    spent: Usage,
     started: Instant,
     tab: usize,
     focus: Focus,
@@ -411,7 +413,7 @@ impl App {
             st: None,
             log: vec![],
             agents: vec![],
-            cost: 0.0,
+            spent: Usage::default(),
             started: Instant::now(),
             tab,
             focus: Focus::Agent,
@@ -495,16 +497,18 @@ impl App {
                     }
                 }
             }
-            Msg::AgentEnd { label, secs, ok, cost } => {
+            Msg::AgentEnd { label, secs, ok, usage } => {
                 if let Some(a) = self.agents.iter_mut().rev().find(|a| a.label == label) {
                     a.ended = Some((secs, ok));
                 }
-                self.cost += cost.unwrap_or(0.0);
+                if let Some(u) = &usage {
+                    self.spent.add(u);
+                }
                 if is_chat(&label) {
                     return;
                 }
-                let cost = cost.map(|c| format!(", ${c:.2}")).unwrap_or_default();
-                self.push_log(if ok { Level::Info } else { Level::Warn }, format!("{label} {} in {secs}s{cost}", if ok { "finished" } else { "failed" }));
+                let spend = if self.cfg.show_cost { super::spend(usage) } else { String::new() };
+                self.push_log(if ok { Level::Info } else { Level::Warn }, format!("{label} {} in {secs}s{spend}", if ok { "finished" } else { "failed" }));
             }
             Msg::State(st) => self.st = Some(*st),
             Msg::Ask(req, reply) => {
@@ -903,7 +907,7 @@ impl App {
             ),
             None => ("starting…".into(), vec![]),
         };
-        let cost = if self.cfg.show_cost { format!("${:.2}  ", self.cost) } else { String::new() };
+        let cost = if self.cfg.show_cost { format!("${:.2} · {} tok  ", self.spent.cost, super::tokens(self.spent.tokens())) } else { String::new() };
         let right = format!("{cost}{:02}:{:02}:{:02} ", el / 3600, el / 60 % 60, el % 60);
         let mut top = vec![Span::from(" scarn ").bold().fg(c(INK)).bg(self.accent), Span::from(" "), Span::from(req).bold()];
         let used: usize = top.iter().map(|s| s.width()).sum();
@@ -1156,7 +1160,10 @@ impl App {
             lines.push(Line::from(vec![Span::from(" next   ").fg(c(MUTED)), Span::from(format!("+{} sources", self.attached)).fg(c(INFO))]));
         }
         if self.cfg.show_cost {
-            lines.push(Line::from(vec![Span::from(" cost   ").fg(c(MUTED)), Span::from(format!("${:.2}", self.cost))]));
+            lines.push(Line::from(vec![Span::from(" cost   ").fg(c(MUTED)), Span::from(format!("${:.2}", self.spent.cost))]));
+            lines.push(Line::from(vec![Span::from(" tokens ").fg(c(MUTED)), Span::from(super::tokens(self.spent.tokens()))]));
+            lines.push(Line::from(vec![Span::from("  in    ").fg(c(MUTED)), Span::from(super::tokens(self.spent.prompt()))]));
+            lines.push(Line::from(vec![Span::from("  out   ").fg(c(MUTED)), Span::from(super::tokens(self.spent.output))]));
         }
         lines.push(Line::from(""));
         match &self.st {
@@ -1883,7 +1890,7 @@ mod render_tests {
         for l in ["⚙ Bash git diff 3f2a9c1 8be01d2 -- .", "⚙ Read src/items/api.rs", "Checking the access check on PUT /items/{id}…", "↳ error: no such file"] {
             app.msg(Msg::AgentLine { label: "r1p2-review-pass".into(), line: l.into() });
         }
-        app.cost = 0.42;
+        app.spent = Usage { cost: 0.42, input: 120, cache_write: 18_000, cache_read: 1_210_000, output: 9_400 };
         app
     }
 
@@ -1907,7 +1914,7 @@ mod render_tests {
         if std::env::var_os("SCARN_SHOW").is_some() {
             println!("{s}");
         }
-        for needle in ["scarn", "Archived items should leave", "build loop · pass 2", "r1p2-review-pass", "codex", "⚙ Read src/items/api.rs", "1 Log", "$0.42"] {
+        for needle in ["scarn", "Archived items should leave", "build loop · pass 2", "r1p2-review-pass", "codex", "⚙ Read src/items/api.rs", "1 Log", "$0.42 · 1.24M tok"] {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
     }
@@ -1978,9 +1985,10 @@ mod render_tests {
         for l in ["⚙ Bash cargo test", "↳ error: exit 101", "3 tests failed"] {
             app.msg(Msg::AgentLine { label: "r1p1-test-area".into(), line: l.into() });
         }
-        app.cost = 1.5;
+        app.spent.cost = 1.5;
+        app.spent.cache_read = 2_000_000;
         let s = screen(&app, 120, 30);
-        assert!(!s.contains("$1.50"), "cost hidden");
+        assert!(!s.contains("$1.50") && !s.contains("2.00M"), "cost hidden");
         assert!(!s.contains("⚙ Bash cargo test"), "tool calls hidden");
         assert!(s.contains("↳ error: exit 101") && s.contains("3 tests failed"));
         assert!(s.contains("Soft delete or flag?"), "opens on the Decisions tab");
@@ -2023,7 +2031,7 @@ mod render_tests {
     #[test]
     fn chat_pane_over_a_running_workflow() {
         let mut app = chatting();
-        app.msg(Msg::AgentEnd { label: "chat-2".into(), secs: 3, ok: true, cost: Some(0.05) });
+        app.msg(Msg::AgentEnd { label: "chat-2".into(), secs: 3, ok: true, usage: Some(Usage { cost: 0.05, ..Default::default() }) });
         app.msg(Msg::Workflow(true));
         app.msg(Msg::State(Box::new(populated().st.unwrap())));
         app.msg(Msg::AgentStart { label: "r1p2-review-pass".into(), agent: "codex".into() });

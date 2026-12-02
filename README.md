@@ -79,7 +79,7 @@ is only one stdin, so the chat waits until the workflow ends.
   - the agent's live output (Claude's tool calls as they happen, and two panes side by
     side during the parallel final check)
   - tabs for the Log, Criteria & proof, Decisions, Knowledge sources and the raw State
-  - a header with the running cost and a clock
+  - a header with the running cost, the tokens used and a clock
 
   Questions and gates open as dialogs over the main panes, so the pipeline stays
   visible. Keys: `Tab`/`←→` or `1`–`5` switch tabs, `f` switches focus, `↑↓ PgUp PgDn`
@@ -137,6 +137,13 @@ implementing, writing tests and reviewing.
 - **Result protocol:** the agent's final message is the report and ends with a
   ` ```json ` block. That works with any CLI that prints its answer. Reports,
   prompts and results are kept in `~/.scarn/work/<project>/<slug>/`.
+- **Fresh sessions, except implement:** every step starts a new agent session and
+  learns what came before from the files. Implement is the exception: with an agent
+  that has a `resume` setting (Claude), each build pass continues the previous pass's
+  session, so it doesn't read the code again. It's told to re-read what test and review
+  may have changed. The session is forgotten when a new round starts, when an `on_max`
+  choice goes back to an earlier entry, and when the work switches workflow. If it's
+  gone (expired, say), the pass starts a new one.
 - **Final check:** test and review run as two agent processes in parallel.
   Review always runs read-only, so it judges the code, not the author's reasoning.
 

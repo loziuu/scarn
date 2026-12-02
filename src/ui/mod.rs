@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow};
 
+use crate::agent::Usage;
 use crate::config::{UiConfig, UiMode};
 use crate::results::Ask;
 use crate::state::State;
@@ -62,7 +63,7 @@ pub trait Frontend: Send + Sync {
     fn question(&self, step: &str, ask: &Ask) -> Result<String>;
     fn agent_started(&self, label: &str, agent: &str);
     fn agent_line(&self, label: &str, line: &str);
-    fn agent_finished(&self, label: &str, secs: u64, ok: bool, cost: Option<f64>);
+    fn agent_finished(&self, label: &str, secs: u64, ok: bool, usage: Option<Usage>);
     fn state(&self, st: &State);
     /// The run is over (done, paused or failed): last words, then the
     /// terminal is the user's again.
@@ -169,8 +170,24 @@ pub fn agent_started(label: &str, agent: &str) {
 pub fn agent_line(label: &str, line: &str) {
     fe().agent_line(label, line)
 }
-pub fn agent_finished(label: &str, secs: u64, ok: bool, cost: Option<f64>) {
-    fe().agent_finished(label, secs, ok, cost)
+pub fn agent_finished(label: &str, secs: u64, ok: bool, usage: Option<Usage>) {
+    fe().agent_finished(label, secs, ok, usage)
+}
+
+/// A token count, short: `980`, `34.5k`, `1.23M`.
+pub fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// A finished run's spend for its log line: `, $0.12, 340.2k tokens (335.0k in, 5.2k out)`.
+fn spend(usage: Option<Usage>) -> String {
+    usage
+        .map(|u| format!(", ${:.2}, {} tokens ({} in, {} out)", u.cost, tokens(u.tokens()), tokens(u.prompt()), tokens(u.output)))
+        .unwrap_or_default()
 }
 pub fn state(st: &State) {
     fe().state(st)

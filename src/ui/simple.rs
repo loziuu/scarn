@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use anyhow::{Result, bail};
 
 use super::{BOLD, CYAN, DIM, Frontend, RESET, YELLOW, strip_ansi};
+use crate::agent::Usage;
 use crate::config::{AgentOutput, SimpleConfig};
 use crate::results::Ask;
 use crate::state::State;
@@ -168,7 +169,7 @@ impl Frontend for Simple {
         }
     }
 
-    fn agent_finished(&self, label: &str, secs: u64, ok: bool, cost: Option<f64>) {
+    fn agent_finished(&self, label: &str, secs: u64, ok: bool, usage: Option<Usage>) {
         if label.starts_with("chat-") {
             return;
         }
@@ -177,8 +178,7 @@ impl Frontend for Simple {
                 self.out(&format!("{DIM}  [{label}] {l}{RESET}"));
             }
         }
-        let cost = cost.map(|c| format!(", ${c:.2}")).unwrap_or_default();
-        self.info(&format!("{label} {} in {secs}s{cost}", if ok { "finished" } else { "failed" }));
+        self.info(&format!("{label} {} in {secs}s{}", if ok { "finished" } else { "failed" }, super::spend(usage)));
     }
 
     fn state(&self, _st: &State) {}

@@ -267,7 +267,7 @@ impl ChatSession {
         });
         match result {
             Ok(out) if !out.report.trim().is_empty() => {
-                self.cost += out.cost.unwrap_or(0.0);
+                self.cost += out.usage.map_or(0.0, |u| u.cost);
                 let before = self.turns.len();
                 let _ = std::fs::write(self.dir.join(format!("transcript-before-compact-{}.json", self.n)), serde_json::to_string_pretty(&self.turns).unwrap_or_default());
                 let now = chrono::Local::now().format("%H:%M").to_string();
@@ -558,7 +558,7 @@ impl ChatSession {
                     // Its session now holds everything up to here.
                     self.seen.insert(self.agent.clone(), self.turns.len());
                 }
-                self.cost += out.cost.unwrap_or(0.0);
+                self.cost += out.usage.map_or(0.0, |u| u.cost);
                 self.attached.clear();
                 ui::chat_message("assistant", &self.agent, out.report.trim());
                 self.save();

@@ -24,6 +24,11 @@ struct Script {
     answers: Mutex<Vec<(String, usize)>>,
     /// The last prompt and agent per `step:mode`.
     prompts: Mutex<HashMap<String, (String, String)>>,
+    /// Every run's `step:mode`, the args it resumed with, and the session
+    /// id it got back (`s1`, `s2`, … in run order).
+    runs: Mutex<Vec<(String, Vec<String>, String)>>,
+    /// The next resumed run finds its session gone.
+    lose_session: Mutex<bool>,
 }
 
 impl Script {
@@ -71,7 +76,7 @@ impl Frontend for FakeUi {
     }
     fn agent_started(&self, _: &str, _: &str) {}
     fn agent_line(&self, _: &str, _: &str) {}
-    fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<f64>) {}
+    fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<crate::agent::Usage>) {}
     fn state(&self, _: &State) {}
     fn finish(&self, _: &str, _: bool) {}
     fn chat_read(&self) -> Option<String> {
@@ -185,16 +190,25 @@ impl H {
 
     fn engine_with(&self, cfg: Config, st: State) -> Engine {
         let script = self.script.clone();
-        let runner = move |p: &Prepared| -> Result<String> {
+        let runner = move |p: &Prepared| -> Result<RunOutput> {
             let key = if p.mode.is_empty() { p.step.clone() } else { format!("{}:{}", p.step, p.mode) };
             script.seq.lock().unwrap().push(key.clone());
+            let session = {
+                let mut runs = script.runs.lock().unwrap();
+                let id = format!("s{}", runs.len() + 1);
+                runs.push((key.clone(), p.extra_args.clone(), id.clone()));
+                id
+            };
+            if !p.extra_args.is_empty() && std::mem::take(&mut *script.lose_session.lock().unwrap()) {
+                return Err(anyhow::anyhow!("No conversation found").context(NoSession));
+            }
             script.prompts.lock().unwrap().insert(key.clone(), (p.prompt.clone(), p.agent_name.clone()));
             let mut outs = script.outputs.lock().unwrap();
             let v = [key.as_str(), p.step.as_str()]
                 .iter()
                 .find_map(|k| outs.get_mut(*k).and_then(|q| q.pop_front()))
                 .unwrap_or_else(|| default_output(&p.step));
-            Ok(format!("report\n```json\n{v}\n```\n"))
+            Ok(RunOutput { report: format!("report\n```json\n{v}\n```\n"), session_id: Some(session), usage: None })
         };
         let layers = Layers { repo: Some(self.root().join(".scarn")), global: None };
         Engine::with(cfg, st, layers, Box::new(runner))
@@ -224,6 +238,18 @@ impl H {
             }
         }
         out
+    }
+
+    /// The runs of `key`: the args each resumed with.
+    fn resumed(&self, key: &str) -> Vec<Vec<String>> {
+        self.script.runs.lock().unwrap().iter().filter(|r| r.0 == key).map(|r| r.1.clone()).collect()
+    }
+
+    /// A config whose fake agent can resume sessions, as Claude's preset does.
+    fn resuming_cfg(&self) -> Config {
+        let mut cfg = self.cfg();
+        cfg.agents.get_mut("fake").unwrap().resume = Some(v(&["--resume", "{session_id}"]));
+        cfg
     }
 
     fn prompt(&self, key: &str) -> (String, String) {
@@ -715,4 +741,71 @@ fn escalation_offers_the_other_workflows() {
     let seq = h.seq();
     assert_eq!(&seq[..6], &v(&["triage", "? Triage: approve?", "environment", "implement", "? Bigger than its route", "design"])[..]);
     assert_eq!(e.st.workflow.as_ref().unwrap().name, "feature");
+}
+
+// ------------------------------------------- implement's kept session
+
+/// Runs the small workflow with a resuming agent: test fails once, review
+/// has one fix, so implement runs three times.
+fn three_build_passes(h: &H) -> Engine {
+    h.out("triage", json!({"workflow": "small"}))
+        .out("test:area", json!({"code_failures": ["t1 fails"]}))
+        .out("review:pass", json!({"fixes": [{"file": "a.rs", "problem": "p", "fix": "f"}]}));
+    let mut e = h.engine_with(h.resuming_cfg(), h.state());
+    e.run().unwrap();
+    e
+}
+
+fn session_of(h: &H, nth_run_of: (&str, usize)) -> String {
+    let runs = h.script.runs.lock().unwrap();
+    runs.iter().filter(|r| r.0 == nth_run_of.0).nth(nth_run_of.1).unwrap().2.clone()
+}
+
+#[test]
+fn implement_continues_its_session_across_build_passes() {
+    let h = H::new();
+    let e = three_build_passes(&h);
+    let first = session_of(&h, ("implement", 0));
+    let second = session_of(&h, ("implement", 1));
+    assert_eq!(h.resumed("implement"), vec![vec![], v(&["--resume", &first]), v(&["--resume", &second])]);
+    assert!(h.prompt("implement").0.contains("This session did the previous run of this step"));
+    // Only implement keeps a session: test and review start fresh every time.
+    for key in ["triage", "test:area", "review:pass", "test:final", "review:final"] {
+        assert!(h.resumed(key).iter().all(|a| a.is_empty()), "{key} resumed");
+    }
+    assert_eq!(e.st.sessions["implement"], Session { agent: "fake".into(), id: session_of(&h, ("implement", 2)) });
+}
+
+#[test]
+fn an_agent_without_resume_always_starts_fresh() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"})).out("test:area", json!({"code_failures": ["t1 fails"]}));
+    h.run();
+    assert_eq!(h.resumed("implement"), vec![Vec::<String>::new(), vec![]]);
+    assert!(!h.prompt("implement").0.contains("This session did the previous run"));
+}
+
+#[test]
+fn a_lost_session_falls_back_to_a_fresh_one() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"})).out("test:area", json!({"code_failures": ["t1 fails"]}));
+    *h.script.lose_session.lock().unwrap() = true;
+    let mut e = h.engine_with(h.resuming_cfg(), h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    let first = session_of(&h, ("implement", 0));
+    // Pass 2 tried the kept session, found it gone and ran fresh, without asking.
+    assert_eq!(h.resumed("implement"), vec![vec![], v(&["--resume", &first]), vec![]]);
+    assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.contains("couldn't continue its earlier session")));
+    assert_eq!(e.st.sessions["implement"].id, session_of(&h, ("implement", 2)));
+}
+
+#[test]
+fn a_new_round_starts_implement_fresh() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}));
+    h.answer("Acceptance", 0).answer("Where should it go back to?", 0);
+    let mut e = h.engine_with(h.resuming_cfg(), h.state());
+    e.run().unwrap();
+    assert_eq!(e.st.round, 2);
+    assert_eq!(h.resumed("implement"), vec![Vec::<String>::new(), vec![]], "round 2's implement didn't resume round 1's");
 }

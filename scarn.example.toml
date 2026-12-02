@@ -87,7 +87,7 @@ sidebar_width = 26         # pipeline column, 16–60
 agent_pane = 58            # % of the right side for agent output (20–80); the tabs get the rest
 default_tab = "log"        # log | proof | decisions | knowledge | state
 accent = "#b4a4e6"         # lavender; a colour name, index ("208") or "#rrggbb"
-show_cost = true           # the $ counter in the header
+show_cost = true           # the $ and token counters in the header and the log
 tool_calls = "all"         # "all" | "errors" | "none": how much agent activity to stream
 mouse = true               # drag selects inside one pane and copies it (OSC 52; in tmux: set -g set-clipboard on),
                            # click focuses, the wheel scrolls. Shift/Option-drag still selects natively.

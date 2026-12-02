@@ -46,6 +46,13 @@ pub struct Legacy {
     pub after_env: Option<String>,
 }
 
+/// An agent session a step can continue on its next run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub agent: String,
+    pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProofLine {
@@ -88,6 +95,10 @@ pub struct State {
     pub loops: BTreeMap<String, u32>,
     /// `from→to` → extra iterations the user allowed this round.
     pub loop_allowance: BTreeMap<String, u32>,
+    /// Entry id → the session its next run continues. Implement keeps one
+    /// across build passes, so it doesn't read the code again; forgotten
+    /// whenever the loop counters start over (new round, approach, workflow).
+    pub sessions: BTreeMap<String, Session>,
     pub held: Option<Held>,
     pub excluded: Vec<String>,
     pub criteria: Vec<String>,

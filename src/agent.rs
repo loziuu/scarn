@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::config::{AgentConfig, OutputFormat, PromptVia};
@@ -30,7 +30,48 @@ pub struct RunOutput {
     pub report: String,
     /// The agent's session, if it reports one (Claude's stream-json does).
     pub session_id: Option<String>,
-    pub cost: Option<f64>,
+    /// What this run cost, if the agent reports it (Claude's stream-json does).
+    pub usage: Option<Usage>,
+}
+
+/// What one run spent: this run only, also when it resumed a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub cost: f64,
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+}
+
+impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.prompt() + self.output
+    }
+
+    /// All input tokens the model read, cached or not.
+    pub fn prompt(&self) -> u64 {
+        self.input + self.cache_write + self.cache_read
+    }
+
+    pub fn add(&mut self, o: &Usage) {
+        self.cost += o.cost;
+        self.input += o.input;
+        self.cache_write += o.cache_write;
+        self.cache_read += o.cache_read;
+        self.output += o.output;
+    }
+}
+
+/// The run failed before the agent started a session: with `--resume`,
+/// the session it was asked to continue is gone.
+#[derive(Debug)]
+pub struct NoSession;
+
+impl std::fmt::Display for NoSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the agent didn't start a session")
+    }
 }
 
 /// Agent processes running now, so quitting can stop them.
@@ -44,10 +85,6 @@ pub fn kill_all() {
 
 /// Runs the agent, streams its output to the UI, saves the report to
 /// `out_file` and returns it.
-pub fn run(inv: &Invocation) -> Result<String> {
-    run_full(inv).map(|o| o.report)
-}
-
 pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     std::fs::write(inv.prompt_file, inv.prompt)?;
     let base = match (&inv.agent.readonly_args, inv.readonly) {
@@ -133,13 +170,15 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         std::fs::write(inv.out_file.with_extension("stderr.log"), &err)?;
     }
     let ok = status.success() && !stream.is_error;
-    ui::agent_finished(inv.label, started.elapsed().as_secs(), ok, stream.cost);
+    ui::agent_finished(inv.label, started.elapsed().as_secs(), ok, stream.usage);
     if !ok {
         let tail: Vec<&str> = err.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
-        let why = if stream.is_error { format!("the agent reported an error: {}", stream.result.clone().unwrap_or_default()) } else { tail.join("\n") };
-        bail!("agent `{}` failed ({status})\n{why}", inv.agent_name);
+        let why = if stream.is_error { format!("the agent reported an error: {}", stream.errors()) } else { tail.join("\n") };
+        let e = anyhow!("agent `{}` failed ({status})\n{why}", inv.agent_name);
+        let never_started = inv.agent.output == OutputFormat::ClaudeStreamJson && !stream.started;
+        return Err(if never_started { e.context(NoSession) } else { e });
     }
-    Ok(RunOutput { report, session_id: stream.session_id, cost: stream.cost })
+    Ok(RunOutput { report, session_id: stream.session_id, usage: stream.usage })
 }
 
 /// Claude Code's `--output-format stream-json`: one JSON event per line.
@@ -149,9 +188,13 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
 struct StreamState {
     texts: Vec<String>,
     result: Option<String>,
-    cost: Option<f64>,
+    /// The `result` event's `errors`, when it failed.
+    result_errors: Vec<String>,
+    usage: Option<Usage>,
     is_error: bool,
     session_id: Option<String>,
+    /// Saw the `init` event: the session ran.
+    started: bool,
 }
 
 impl StreamState {
@@ -165,6 +208,7 @@ impl StreamState {
         let content = |v: &Value| v["message"]["content"].as_array().cloned().unwrap_or_default();
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => {
+                self.started = true;
                 vec![format!("↳ session started ({})", v["model"].as_str().unwrap_or("model ?"))]
             }
             Some("assistant") => {
@@ -195,8 +239,9 @@ impl StreamState {
                 .collect(),
             Some("result") => {
                 self.result = v["result"].as_str().map(String::from);
-                self.cost = v["total_cost_usd"].as_f64();
+                self.usage = Some(usage(&v));
                 self.is_error = v["is_error"].as_bool().unwrap_or(false);
+                self.result_errors = v["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
                 vec![format!(
                     "■ {} after {} turns",
                     if self.is_error { "failed" } else { "done" },
@@ -207,9 +252,46 @@ impl StreamState {
         }
     }
 
+    fn errors(&self) -> String {
+        match (&self.result, self.result_errors.is_empty()) {
+            (Some(r), _) if !r.is_empty() => r.clone(),
+            (_, false) => self.result_errors.join("; "),
+            _ => String::new(),
+        }
+    }
+
     /// The final message, or everything said if there was no result event.
     fn report(&self) -> String {
         self.result.clone().unwrap_or_else(|| self.texts.join("\n\n"))
+    }
+}
+
+/// A `result` event's spend. `total_cost_usd`, `modelUsage` and `usage` add
+/// up the whole session, earlier `--resume`d runs included, so this run's
+/// share is `model_usage_since_last_result` when Claude sends it.
+fn usage(v: &Value) -> Usage {
+    let per_model = [&v["model_usage_since_last_result"], &v["modelUsage"]].into_iter().find_map(|m| m.as_object().filter(|m| !m.is_empty()));
+    if let Some(models) = per_model {
+        let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or(0);
+        return models.values().fold(Usage::default(), |mut u, m| {
+            u.add(&Usage {
+                cost: m["costUSD"].as_f64().unwrap_or(0.0),
+                input: n(m, "inputTokens"),
+                cache_write: n(m, "cacheCreationInputTokens"),
+                cache_read: n(m, "cacheReadInputTokens"),
+                output: n(m, "outputTokens"),
+            });
+            u
+        });
+    }
+    let u = &v["usage"];
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    Usage {
+        cost: v["total_cost_usd"].as_f64().unwrap_or(0.0),
+        input: n("input_tokens"),
+        cache_write: n("cache_creation_input_tokens"),
+        cache_read: n("cache_read_input_tokens"),
+        output: n("output_tokens"),
     }
 }
 
@@ -252,11 +334,38 @@ mod tests {
         assert!(s.event(r#"{"type":"rate_limit_event"}"#).is_empty());
         s.event(r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"result":"the report","total_cost_usd":0.12}"#);
         assert_eq!(s.report(), "the report");
-        assert_eq!(s.cost, Some(0.12));
+        assert_eq!(s.usage.map(|u| u.cost), Some(0.12));
         assert!(!s.is_error);
         assert_eq!(s.session_id, None);
         s.event(r#"{"type":"system","subtype":"init","session_id":"abc-123"}"#);
         assert_eq!(s.session_id.as_deref(), Some("abc-123"));
+        assert!(s.started);
+    }
+
+    #[test]
+    fn a_resumed_run_counts_only_its_own_spend() {
+        // Claude's result after a --resume: the totals cover the whole session.
+        let mut s = StreamState::default();
+        s.event(r#"{"type":"result","is_error":false,"num_turns":1,"result":"r","total_cost_usd":0.66,
+            "usage":{"input_tokens":2,"cache_creation_input_tokens":1261,"cache_read_input_tokens":60966,"output_tokens":2224},
+            "modelUsage":{"opus":{"inputTokens":22,"outputTokens":8651,"cacheReadInputTokens":481734,"cacheCreationInputTokens":49283,"costUSD":0.66}},
+            "model_usage_since_last_result":{"opus":{"inputTokens":2,"outputTokens":2224,"cacheReadInputTokens":60966,"cacheCreationInputTokens":1261,"costUSD":0.06},
+                "haiku":{"inputTokens":100,"outputTokens":10,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.01}}}"#);
+        let u = s.usage.unwrap();
+        assert!((u.cost - 0.07).abs() < 1e-9, "{u:?}");
+        assert_eq!((u.input, u.cache_write, u.cache_read, u.output), (102, 1261, 60966, 2234));
+        assert_eq!(u.tokens(), 102 + 1261 + 60966 + 2234);
+        assert_eq!(u.prompt(), 102 + 1261 + 60966);
+    }
+
+    #[test]
+    fn a_session_that_never_started() {
+        // What `claude --resume <unknown id>` prints: a result, no init.
+        let mut s = StreamState::default();
+        s.event(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"0000","total_cost_usd":0,"modelUsage":{},"errors":["No conversation found with session ID: 0000"]}"#);
+        assert!(s.is_error && !s.started);
+        assert_eq!(s.errors(), "No conversation found with session ID: 0000");
+        assert_eq!(s.usage.map(|u| u.tokens()), Some(0));
     }
 
     #[test]
