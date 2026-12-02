@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Invocation};
 use crate::config::{AgentConfig, Config};
-use crate::kb::{self, Hit, Knowledge, Raggamuffin};
+use crate::kb::{self, Hit, KnowledgeBases};
 use crate::prompt;
 use crate::state::project_dir;
 use crate::ui;
@@ -63,7 +63,7 @@ pub struct ChatSession {
     /// How many turns each agent's native session has already seen.
     seen: HashMap<String, usize>,
     turns: Vec<Turn>,
-    kb: Option<Raggamuffin>,
+    kb: Option<KnowledgeBases>,
     kb_auto: bool,
     attached: Vec<Hit>,
     dir: PathBuf,
@@ -111,7 +111,7 @@ Saved
 
 const KEYS_DASHBOARD: &str = "\
 Keys (dashboard)
-  Enter              send            Alt-Enter   new line
+  Enter              send            Shift-Enter  new line
   ↑↓ PgUp PgDn End   scroll the chat
   Ctrl-W             switch between the chat and the workflow
   c                  in the workflow view: open the chat pane under the agent output
@@ -142,7 +142,7 @@ impl ChatSession {
         if !cfg.agents.contains_key(&agent) {
             bail!("no agent `{agent}` configured (have: {})", cfg.agents.keys().cloned().collect::<Vec<_>>().join(", "));
         }
-        let kb = cfg.kb.enabled.then(|| Raggamuffin::new(&cfg.kb));
+        let kb = KnowledgeBases::from_config(&cfg.kb);
         let dir = new_chat_dir(&root)?;
         Ok(ChatSession {
             root,
@@ -415,15 +415,21 @@ impl ChatSession {
 
     /// Adds new hits to `attached`; returns how many.
     fn search(&mut self, q: &str) -> Result<usize> {
-        let Some(kb) = &self.kb else { bail!("disabled in the config ([kb] enabled = false)") };
-        let mut n = 0;
-        for h in kb.search(q, self.cfg.kb.top_k)? {
-            if h.score >= self.cfg.kb.min_score && !self.attached.iter().any(|a| a.key() == h.key()) {
+        let Some(kb) = &self.kb else { bail!("disabled in the config ([kb] enabled = false, or no source enabled)") };
+        let found = kb.search(&[q.to_string()], None);
+        if found.failed.len() == kb.len() {
+            bail!("{}", found.failed.join("; "));
+        }
+        let before = self.attached.len();
+        for h in found.hits {
+            if !self.attached.iter().any(|a| a.key() == h.key()) {
                 self.attached.push(h);
-                n += 1;
             }
         }
-        Ok(n)
+        if !found.failed.is_empty() {
+            self.system(&format!("Some knowledge bases are unavailable: {}", found.failed.join("; ")));
+        }
+        Ok(self.attached.len() - before)
     }
 
     // --------------------------------------------------------------- talking
@@ -723,6 +729,14 @@ mod tests {
         let p = s.prompt("go on", None, false).unwrap();
         assert!(p.contains("**Summary of the earlier conversation (compacted):** Agreed: cursor pagination"));
         assert!(s.context().contains("**summary of the earlier conversation**: Agreed"));
+    }
+
+    #[test]
+    fn dashboard_keys_name_shift_enter_for_a_new_line() {
+        assert!(KEYS_DASHBOARD.contains("Shift-Enter  new line"), "{KEYS_DASHBOARD}");
+        // Split, so a grep for the old key over src only finds real UI text.
+        assert!(!KEYS_DASHBOARD.contains(concat!("Alt", "-Enter")), "{KEYS_DASHBOARD}");
+        assert!(!help().contains(concat!("Alt", "-Enter")));
     }
 
     #[test]

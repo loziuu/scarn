@@ -44,6 +44,10 @@ without one get the conversation replayed, capped at about 40k characters. Each
 conversation is saved under `~/.scarn/work/<project>/chats/<time>/`; when you
 leave you can discard it instead, which deletes that folder.
 
+In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
+needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in
+others, such as GNOME Terminal or tmux without `extended-keys`, it sends like Enter.
+
 **Agent memory.** An agent can keep its own memory, outside what scarn sends it.
 Claude Code's auto memory is one example. An agent's `chat_args` are added to every
 chat turn, with `{chat_dir}` replaced by the conversation's directory. Claude's preset
@@ -238,18 +242,21 @@ overrides.
 
 ## Knowledge base
 
-scarn queries [raggamuffin](../raggamuffin)'s `POST /search` (hybrid search over
-Qdrant across Confluence and Bitbucket) with the request text and the search
-terms triage proposes. It injects the best hits into the prompts of the steps with
+scarn queries every knowledge base configured in `[kb.sources.<name>]` with the
+request text and the search terms triage proposes, and merges the hits, best first.
+Each source has a `type`; the only one so far is `raggamuffin`, whose
+[`POST /search`](../raggamuffin) does hybrid search over Qdrant across Confluence and
+Bitbucket. Without `[kb.sources]`, `kb.url` and `kb.filters` describe a single
+raggamuffin, as before. scarn injects the best hits into the prompts of the steps with
 `kb: true` (triage, design and diagnose by default; `kb.steps` overrides it with a
 list), up to `kb.max_chars`.
 Every step sees the list of sources in `state.md`. Because the harness does the
 retrieval, agents that can't use MCP get the same context. Agents tagged `kb-mcp`
-are also told they can search further themselves. If the knowledge base is down,
-scarn logs one line and carries on.
+are also told they can search further themselves. If a knowledge base is down,
+scarn logs one line, uses the others and carries on. `scarn doctor` checks each one.
 
-Use `kb.filters` (`space`, `repo`) to keep hits on the project. Without filters,
-the whole index is fair game.
+Use a source's `filters` (`space`, `repo`) to keep hits on the project. Without
+filters, the whole index is fair game. `top_k` and `min_score` can be set per source.
 
 ## Configuration
 

@@ -71,6 +71,30 @@ pub struct Dashboard {
     inbox: Mutex<Receiver<String>>,
 }
 
+/// Most terminals send the same bytes for Enter and Shift-Enter. Asking for
+/// the kitty keyboard protocol's disambiguated codes lets the chat tell them
+/// apart where the terminal supports it (kitty, WezTerm, foot, Ghostty);
+/// others ignore the request. On is called after ratatui enters the
+/// alternate screen, and off before it leaves, because the terminal keeps
+/// separate flag stacks per screen. Turning it on also hooks panics, so a
+/// crash doesn't leave the shell in kitty-keyboard mode. Errors are ignored:
+/// a terminal that can't do it just keeps plain Enter.
+fn keyboard_enhancement(on: bool) {
+    use crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    if on {
+        // Runs before ratatui's own hook (installed by try_init), which
+        // leaves the alternate screen.
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+            next(info);
+        }));
+        let _ = crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
+    } else {
+        let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
 impl Dashboard {
     pub fn start(cfg: DashboardConfig) -> Result<Dashboard> {
         let (tx, rx) = mpsc::channel();
@@ -78,14 +102,24 @@ impl Dashboard {
         // ratatui::init enters the alternate screen and raw mode, and
         // installs a panic hook that restores the terminal.
         let terminal = ratatui::try_init()?;
+        keyboard_enhancement(true);
         let thread = std::thread::Builder::new().name("dashboard".into()).spawn(move || {
             let mut app = App::new(cfg, chat_tx);
             let r = app.run(terminal, rx);
+            keyboard_enhancement(false);
             ratatui::restore();
             if let Err(e) = r {
                 eprintln!("dashboard: {e:#}");
             }
-        })?;
+        });
+        let thread = match thread {
+            Ok(t) => t,
+            Err(e) => {
+                keyboard_enhancement(false);
+                ratatui::restore();
+                return Err(e.into());
+            }
+        };
         Ok(Dashboard { tx, thread: Mutex::new(Some(thread)), inbox: Mutex::new(inbox) })
     }
 
@@ -472,6 +506,7 @@ impl App {
             Overlay::QuitConfirm => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     crate::agent::kill_all();
+                    keyboard_enhancement(false);
                     ratatui::restore();
                     if self.workflow_active || !self.chat_mode {
                         eprintln!("Stopped. The interrupted step runs again on `scarn resume`.");
@@ -528,7 +563,7 @@ impl App {
                 }
             }
             KeyCode::Esc if self.chat_open => self.chat_open = false,
-            KeyCode::Enter if k.modifiers.contains(KeyModifiers::ALT) || k.modifiers.contains(KeyModifiers::SHIFT) => self.input.push('\n'),
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => self.input.push('\n'),
             KeyCode::Enter => {
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
@@ -895,9 +930,9 @@ impl App {
             },
             Overlay::Modal(_) => &[("↑↓", "select"), ("1-9", "pick"), ("Enter", "confirm"), ("PgUp/PgDn", "scroll text"), ("Ctrl-C", "pause")],
             _ if self.view == View::Chat && self.st.is_some() => {
-                &[("Enter", "send"), ("Alt-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "quit")]
             }
-            _ if self.view == View::Chat => &[("Enter", "send"), ("Alt-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "quit")],
+            _ if self.view == View::Chat => &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓ PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "quit")],
             _ if self.chat_open => &[("Enter", "send"), ("Esc", "close chat"), ("Ctrl-W", "chat view"), ("↑↓ PgUp PgDn", "scroll")],
             _ if self.chat_mode => {
                 &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("c", "chat"), ("Ctrl-W", "chat view"), ("q", "quit")]
@@ -1002,7 +1037,7 @@ impl App {
 
         let hint = match busy {
             Some(a) => format!(" {} is answering… ", a.agent),
-            None => " Enter send · Alt-Enter new line · /help ".to_string(),
+            None => " Enter send · Shift-Enter new line · /help ".to_string(),
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -1683,5 +1718,126 @@ mod render_tests {
         app.input = "/kb on".into();
         app.key(key(KeyCode::Enter));
         assert_eq!(rx.try_recv().unwrap(), "/kb on");
+    }
+
+    /// A chat-only session, idle, with its sent messages readable from `rx`.
+    fn idle_chat() -> (App, Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(DashboardConfig::default(), tx);
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        (app, rx)
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    #[test]
+    fn shift_enter_starts_a_new_line_and_sends_nothing() {
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        // The chat view.
+        let (mut app, rx) = idle_chat();
+        assert_eq!(app.view, View::Chat);
+        type_in(&mut app, "first");
+        app.key(shift_enter);
+        type_in(&mut app, "second");
+        assert_eq!(app.input, "first\nsecond");
+        assert!(rx.try_recv().is_err(), "Shift-Enter sent the message");
+        assert!(app.chat.is_empty(), "nothing echoed");
+        // Enter then sends both lines as one message.
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().unwrap(), "first\nsecond");
+        assert_eq!(app.input, "");
+
+        // The chat pane opened over a running workflow.
+        let (mut app, rx) = idle_chat();
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        type_in(&mut app, "why");
+        app.key(shift_enter);
+        assert_eq!(app.input, "why\n");
+        assert!(rx.try_recv().is_err(), "Shift-Enter sent the message from the chat pane");
+        assert!(app.chat_open, "the pane stays open");
+    }
+
+    #[test]
+    fn alt_enter_sends_like_enter() {
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        let (mut app, rx) = idle_chat();
+        type_in(&mut app, "hi");
+        app.key(alt_enter);
+        assert_eq!(rx.try_recv().unwrap(), "hi");
+        assert_eq!(app.input, "", "sent and cleared, no new line");
+        assert_eq!(app.chat.last().map(|e| (e.role.as_str(), e.text.as_str())), Some(("user", "hi")));
+        // Empty input: nothing to send, and no new line either.
+        app.key(alt_enter);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn plain_enter_sends_ignores_empty_and_holds_while_answering() {
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let (mut app, rx) = idle_chat();
+        // Empty and blank input is ignored.
+        app.key(enter);
+        type_in(&mut app, "  ");
+        app.key(enter);
+        assert!(rx.try_recv().is_err(), "blank input was sent");
+        assert!(app.chat.is_empty());
+        app.input.clear();
+        type_in(&mut app, "hi");
+        app.key(enter);
+        assert_eq!(rx.try_recv().unwrap(), "hi");
+        assert_eq!(app.input, "");
+        // While the chat agent answers: held, with a note.
+        app.msg(Msg::AgentStart { label: "chat-1".into(), agent: "claude".into() });
+        type_in(&mut app, "more");
+        app.key(enter);
+        assert!(rx.try_recv().is_err(), "held while claude answers");
+        assert_eq!(app.input, "more");
+        let last = app.chat.last().unwrap();
+        assert_eq!((last.role.as_str(), last.text.as_str()), ("system", "claude is still answering; send this when it's done."));
+    }
+
+    #[test]
+    fn the_chat_shows_shift_enter_not_alt_enter() {
+        // Chat only: the input box's title and the footer.
+        // The old key is spelled split, so a grep for it over src only finds real UI text.
+        let (app, _rx) = idle_chat();
+        let s = screen(&app, 140, 30);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        assert!(s.contains("Enter send · Shift-Enter new line · /help"), "input hint\n{s}");
+        assert!(s.contains("Shift-Enter  new line"), "footer hint\n{s}");
+        assert!(!s.contains(concat!("Alt", "-Enter")), "{s}");
+        // The chat view while a workflow has state (the Ctrl-W footer).
+        let (mut app, _rx) = idle_chat();
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        assert_eq!(app.view, View::Chat);
+        let s = screen(&app, 140, 30);
+        assert!(s.contains("Shift-Enter  new line") && s.contains("Ctrl-W  workflow"), "{s}");
+        assert!(!s.contains(concat!("Alt", "-Enter")), "{s}");
+    }
+
+    #[test]
+    fn multiline_dialog_keys_are_unchanged() {
+        let (tx, _rx) = mpsc::channel();
+        let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
+        let key = |c, mods| KeyEvent::new(c, mods);
+        for ch in "one".chars() {
+            assert!(m.key(key(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
+        }
+        assert!(m.key(key(KeyCode::Enter, KeyModifiers::NONE)).is_none(), "Enter doesn't submit");
+        assert!(m.key(key(KeyCode::Char('2'), KeyModifiers::NONE)).is_none());
+        assert!(m.key(key(KeyCode::Enter, KeyModifiers::SHIFT)).is_none(), "Shift-Enter doesn't submit");
+        assert!(m.key(key(KeyCode::Char('3'), KeyModifiers::NONE)).is_none());
+        assert_eq!(m.input.as_deref(), Some("one\n2\n3"));
+        assert!(matches!(m.key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)), Some(Reply::Text(t)) if t == "one\n2\n3"));
     }
 }

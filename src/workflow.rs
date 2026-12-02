@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use crate::agent::{self, Invocation};
 use crate::config::{AgentConfig, Config};
 use crate::git;
-use crate::kb::{self, Knowledge, Raggamuffin};
+use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
 use crate::results::*;
 use crate::state::{Held, Pos, ProofLine, State, project_dir};
@@ -48,7 +48,7 @@ type Runner = dyn Fn(&Prepared) -> Result<String> + Send + Sync;
 pub struct Engine {
     pub cfg: Config,
     pub st: State,
-    kb: Option<Box<dyn Knowledge + Send + Sync>>,
+    kb: Option<KnowledgeBases>,
     layers: Layers,
     runner: Box<Runner>,
     /// The last step run's summary and report, for a generic gate.
@@ -139,7 +139,7 @@ impl Engine {
     }
 
     fn with(cfg: Config, st: State, layers: Layers, runner: Box<Runner>) -> Engine {
-        let kb: Option<Box<dyn Knowledge + Send + Sync>> = if cfg.kb.enabled { Some(Box::new(Raggamuffin::new(&cfg.kb))) } else { None };
+        let kb = KnowledgeBases::from_config(&cfg.kb);
         Engine { cfg, st, kb, layers, runner, last: None }
     }
 
@@ -653,34 +653,22 @@ impl Engine {
         let Some(kb) = &self.kb else { return };
         let mut queries = vec![self.st.request.clone()];
         queries.extend(self.st.kb_queries.iter().cloned());
-        let mut added = 0;
+        let found = kb.search(&queries, None);
         let before = self.st.context.len();
-        let mut failed = None;
-        for q in &queries {
-            match kb.search(q, self.cfg.kb.top_k) {
-                Ok(hits) => {
-                    for h in hits {
-                        if h.score >= self.cfg.kb.min_score && !self.st.context.iter().any(|c| c.key() == h.key()) {
-                            self.st.context.push(h);
-                            added += 1;
-                        }
-                    }
-                }
-                Err(e) => {
-                    failed = Some(format!("{e:#}"));
-                    break;
-                }
+        for h in found.hits {
+            if !self.st.context.iter().any(|c| c.key() == h.key()) {
+                self.st.context.push(h);
             }
         }
-        match failed {
-            Some(e) => self.log(format!("knowledge base unavailable, going on without it: {e}")),
-            None if added > 0 => {
-                let list = self.st.context[before..].iter().map(|h| format!("{:.2}  {}\n      {}", h.score, h.label, h.url)).collect::<Vec<_>>().join("\n");
-                ui::panel(&format!("knowledge base: {added} new sources for {step}"), &list);
-                self.st.log.push(format!("{} r{}p{}: knowledge base: {added} new sources for {step}",
-                    chrono::Local::now().format("%Y-%m-%d %H:%M"), self.st.round, self.st.build_pass));
-            }
-            None => {}
+        let added = self.st.context.len() - before;
+        if !found.failed.is_empty() {
+            self.log(format!("knowledge base unavailable, going on without it: {}", found.failed.join("; ")));
+        }
+        if added > 0 {
+            let list = self.st.context[before..].iter().map(|h| format!("{:.2}  {}\n      {}", h.score, h.label, h.url)).collect::<Vec<_>>().join("\n");
+            ui::panel(&format!("knowledge base: {added} new sources for {step}"), &list);
+            self.st.log.push(format!("{} r{}p{}: knowledge base: {added} new sources for {step}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M"), self.st.round, self.st.build_pass));
         }
     }
 

@@ -4,8 +4,8 @@
 //! Layers, later wins: built-in presets → `~/.config/scarn/config.toml` →
 //! `<git root>/.scarn/config.toml`. Within a layer, an `[agents.<name>]`
 //! table replaces that agent wholesale; `[steps]` entries are merged;
-//! `[kb]` and `[limits]` replace the previous layer's table (unset fields
-//! take their defaults).
+//! `[kb]` (with its `[kb.sources]`) and `[limits]` replace the previous
+//! layer's table (unset fields take their defaults).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -112,18 +112,23 @@ impl AgentConfig {
     }
 }
 
+/// The shared knowledge-base settings, and the knowledge bases themselves
+/// in `[kb.sources.<name>]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KbConfig {
     pub enabled: bool,
-    /// raggamuffin's HTTP API (`raggamuffin serve`).
-    pub url: String,
-    /// Hits per query.
+    /// Without `[kb.sources]`: the one raggamuffin's URL (`raggamuffin serve`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Without `[kb.sources]`: exact-match filters passed to its /search
+    /// (`space`, `repo`, `source`, `language`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, String>,
+    /// Hits per query, per source.
     pub top_k: usize,
     /// Most characters of retrieved text injected into one prompt.
     pub max_chars: usize,
-    /// Exact-match filters passed to /search (`space`, `repo`, `source`, `language`).
-    pub filters: BTreeMap<String, String>,
     /// Steps whose prompts get the retrieved text. Unset: each step's
     /// frontmatter decides (triage is on). Every step sees the source list
     /// in the state file.
@@ -131,19 +136,86 @@ pub struct KbConfig {
     pub steps: Option<Vec<String>>,
     /// Drop hits scoring below this.
     pub min_score: f32,
+    /// The knowledge bases, by name. Empty: one raggamuffin at `url`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, KbSource>,
 }
+
+pub const DEFAULT_KB_URL: &str = "http://127.0.0.1:8080";
 
 impl Default for KbConfig {
     fn default() -> Self {
         KbConfig {
             enabled: true,
-            url: "http://127.0.0.1:8080".into(),
+            url: None,
+            filters: BTreeMap::new(),
             top_k: 6,
             max_chars: 12_000,
-            filters: BTreeMap::new(),
             steps: None,
             min_score: 0.0,
+            sources: BTreeMap::new(),
         }
+    }
+}
+
+impl KbConfig {
+    /// The knowledge bases by name: `[kb.sources]`, else one raggamuffin
+    /// called `default` from `url` and `filters`.
+    pub fn sources(&self) -> Vec<(String, KbSource)> {
+        if !self.sources.is_empty() {
+            return self.sources.iter().map(|(n, s)| (n.clone(), s.clone())).collect();
+        }
+        let url = self.url.clone().unwrap_or_else(|| DEFAULT_KB_URL.into());
+        vec![("default".into(), KbSource { url: Some(url), filters: self.filters.clone(), ..KbSource::default() })]
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.sources.is_empty() && (self.url.is_some() || !self.filters.is_empty()) {
+            bail!("[kb] `url` and `filters` are for a single knowledge base; with [kb.sources.<name>] set them in each source");
+        }
+        for (name, s) in &self.sources {
+            match s.kind {
+                KbKind::Raggamuffin if s.url.as_deref().is_none_or(|u| u.trim().is_empty()) => {
+                    bail!("[kb.sources.{name}]: a raggamuffin source needs a `url`")
+                }
+                KbKind::Raggamuffin => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The backend a knowledge base runs on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KbKind {
+    /// raggamuffin's HTTP API (`raggamuffin serve`): hybrid dense + BM25
+    /// over Qdrant.
+    #[default]
+    Raggamuffin,
+}
+
+/// One `[kb.sources.<name>]`. Unset `top_k` and `min_score` come from `[kb]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KbSource {
+    #[serde(rename = "type")]
+    pub kind: KbKind,
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Exact-match filters passed to /search (`space`, `repo`, `source`, `language`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+}
+
+impl Default for KbSource {
+    fn default() -> Self {
+        KbSource { kind: KbKind::Raggamuffin, enabled: true, url: None, filters: BTreeMap::new(), top_k: None, min_score: None }
     }
 }
 
@@ -455,6 +527,7 @@ impl Config {
         }
         cfg.ui = ui.try_into().context("parsing [ui]")?;
         cfg.ui.validate()?;
+        cfg.kb.validate()?;
         Ok(cfg)
     }
 
@@ -563,5 +636,32 @@ mod tests {
         // `scarn config` prints both forms.
         let printed = toml::to_string_pretty(&cfg).unwrap();
         assert!(printed.contains("review = \"codex\"") && printed.contains("[steps.code_review]"), "{printed}");
+    }
+
+    #[test]
+    fn kb_sources_are_named_tables() {
+        let fc: FileConfig = toml::from_str(
+            "[kb]\ntop_k = 4\n[kb.sources.team]\ntype = \"raggamuffin\"\nurl = \"http://a:8080\"\nfilters = { space = \"TEAM\" }\n\
+             [kb.sources.payments]\nurl = \"http://b:8080\"\ntop_k = 2\nmin_score = 0.3\nenabled = false",
+        )
+        .unwrap();
+        let kb = fc.kb.unwrap();
+        kb.validate().unwrap();
+        let sources = kb.sources();
+        assert_eq!(sources.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["payments", "team"]);
+        assert_eq!((sources[0].1.top_k, sources[0].1.min_score, sources[0].1.enabled), (Some(2), Some(0.3), false));
+        assert_eq!((sources[1].1.kind, sources[1].1.filters["space"].as_str()), (KbKind::Raggamuffin, "TEAM"));
+
+        // The old single-table form is one source called `default`.
+        let old: KbConfig = toml::from_str("url = \"http://c:8080\"\nfilters = { repo = \"x\" }").unwrap();
+        let s = old.sources();
+        assert_eq!((s[0].0.as_str(), s[0].1.url.as_deref(), s[0].1.filters["repo"].as_str()), ("default", Some("http://c:8080"), "x"));
+        assert_eq!(KbConfig::default().sources()[0].1.url.as_deref(), Some(DEFAULT_KB_URL));
+
+        let bad = |t: &str| toml::from_str::<KbConfig>(t).map_err(|e| e.to_string()).and_then(|k| k.validate().map_err(|e| e.to_string()));
+        assert!(bad("[sources.x]\nfilters = { a = \"b\" }").unwrap_err().contains("needs a `url`"));
+        assert!(bad("url = \"http://c\"\n[sources.x]\nurl = \"http://d\"").unwrap_err().contains("each source"));
+        assert!(bad("[sources.x]\nurl = \"http://d\"\nurll = 1").is_err(), "a mistyped key is refused");
+        assert!(bad("[sources.x]\ntype = \"pinecone\"\nurl = \"http://d\"").is_err(), "an unknown type is refused");
     }
 }

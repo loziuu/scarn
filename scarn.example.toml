@@ -44,16 +44,31 @@ capabilities = ["kb-mcp"]   # it has raggamuffin's MCP tools too; add "browser" 
 # args = ["--yes-always", "--message-file", "{prompt_file}"]
 # prompt_via = "file"
 
+# Settings shared by every knowledge base. Each one is a [kb.sources.<name>]; every
+# query goes to all enabled sources and the hits are merged, best first.
 [kb]
-enabled = true
-url = "http://127.0.0.1:8080"      # raggamuffin serve
-top_k = 6
+enabled = true                     # false: no retrieval at all
+top_k = 6                          # hits per query, per source
 max_chars = 12000                  # retrieved text per prompt
 min_score = 0.0
 # Which steps' prompts get the retrieved text. Unset (the default): each step's
 # frontmatter `kb:` decides (design and diagnose have it) and triage is on.
 # steps = ["triage", "design", "diagnose"]
+
+[kb.sources.team]
+type = "raggamuffin"               # the backend; raggamuffin is the only one so far
+url = "http://127.0.0.1:8080"      # raggamuffin serve
 # filters = { space = "TEAMX" }    # or repo = "acme/payments", source = "confluence"
+
+# [kb.sources.payments]
+# url = "http://payments-kb:8080"
+# filters = { repo = "acme/payments" }
+# top_k = 3                        # top_k and min_score override [kb]'s for this source
+# min_score = 0.3
+# enabled = false
+
+# Without [kb.sources], `url` and `filters` in [kb] describe a single raggamuffin
+# (called `default`), and http://127.0.0.1:8080 is used when nothing is set.
 
 [limits]
 passes = 3       # default `max` of a workflow's on_fail edges: times per round before scarn asks

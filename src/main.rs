@@ -19,7 +19,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use config::{BUILTIN_STEPS, Config};
-use kb::Knowledge;
 use state::{Pos, State};
 use workflow::defs::{self, Layers};
 use ui::{BOLD, DIM, GREEN, RED, RESET};
@@ -346,12 +345,18 @@ fn drop_work(cwd: &std::path::Path, slug: &str) -> Result<()> {
 fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result<()> {
     let root = git::root(cwd).ok();
     let cfg = Config::load(root.as_deref())?;
-    let kb = kb::Raggamuffin::new(&cfg.kb);
-    let hits = kb.search(query, top_k.unwrap_or(cfg.kb.top_k))?;
-    for h in &hits {
-        println!("{BOLD}{:.3}  {}{RESET}\n       {DIM}{}{RESET}", h.score, h.label, h.url);
+    let Some(kbs) = kb::KnowledgeBases::build(&cfg.kb) else { bail!("no knowledge base is enabled in [kb.sources]") };
+    let found = kbs.search(&[query.to_string()], top_k);
+    for e in &found.failed {
+        println!("{RED}unavailable{RESET} {e}");
     }
-    println!("\n{DIM}What a prompt would get:{RESET}\n{}", kb::prompt_block(&hits, cfg.kb.max_chars).chars().take(1500).collect::<String>());
+    if found.failed.len() == kbs.len() {
+        bail!("no knowledge base answered");
+    }
+    for h in &found.hits {
+        println!("{BOLD}{:.3}  {}{RESET}\n       {DIM}{}  ({}){RESET}", h.score, h.label, h.url, h.kb);
+    }
+    println!("\n{DIM}What a prompt would get:{RESET}\n{}", kb::prompt_block(&found.hits, cfg.kb.max_chars).chars().take(1500).collect::<String>());
     Ok(())
 }
 
@@ -403,17 +408,22 @@ fn doctor(cwd: &std::path::Path) -> Result<()> {
     for p in &problems {
         println!("  {RED}problem{RESET} {p}");
     }
-    print!("\nknowledge base  ");
+    print!("\nknowledge base");
     if !cfg.kb.enabled {
-        println!("disabled");
+        println!("  disabled");
     } else {
-        let kb = kb::Raggamuffin::new(&cfg.kb);
-        match kb.health() {
-            Ok(()) => println!("{} {}, injected into: {}", kb.describe(), ok(true), match &cfg.kb.steps {
-                Some(l) => l.join(", "),
-                None => "triage, and the steps whose frontmatter or entry sets `kb: true`".into(),
-            }),
-            Err(e) => println!("{RED}{e:#}{RESET}\n  start it: raggamuffin serve (needs Qdrant)"),
+        println!("  injected into: {}", match &cfg.kb.steps {
+            Some(l) => l.join(", "),
+            None => "triage, and the steps whose frontmatter or entry sets `kb: true`".into(),
+        });
+        for (name, s) in cfg.kb.sources().iter().filter(|(_, s)| !s.enabled) {
+            println!("  {:<12} {DIM}disabled ({}){RESET}", name, s.url.as_deref().unwrap_or_default());
+        }
+        for (name, what, health) in kb::KnowledgeBases::from_config(&cfg.kb).map(|k| k.health()).unwrap_or_default() {
+            match health {
+                Ok(()) => println!("  {:<12} {what} {}", name, ok(true)),
+                Err(e) => println!("  {:<12} {RED}{e:#}{RESET}\n  {:<12} start it: raggamuffin serve (needs Qdrant)", name, ""),
+            }
         }
     }
     Ok(())
