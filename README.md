@@ -3,7 +3,8 @@
 The `/gangbang` workflow as a standalone harness: profile → triage → design or
 diagnosis → build loop (implement → test → review) → final check → manual checks →
 acceptance. You can plug **any coding agent CLI** into **any step**: Claude Code,
-Codex, Copilot, aider, and so on.
+Codex, Copilot, aider, and so on. The steps and their order are files you can
+override or add to: see [Steps and workflows](#steps-and-workflows).
 
 It's also a chat: plain `scarn` opens a conversation with the agent of your choice,
 and `/run` hands that conversation to the workflow.
@@ -18,7 +19,7 @@ scarn run "archived items should leave the default list"
 scarn resume [slug]                # continue after a pause or a crash
 scarn list | scarn drop <slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
-scarn config [--prompt review.md]
+scarn config [--prompt triage.md | --step review | --workflow bug]
 ```
 
 ## Chat
@@ -98,9 +99,9 @@ override `ui.mode`. Mistyped keys and bad values are refused when scarn starts.
 
 **The harness (code) owns** everything that must be exact:
 
-- the route for each kind of request
-- the build loop and its limits (3 passes a round, 3 rounds)
-- the human gates (✋ triage, design or diagnosis, acceptance)
+- the route: the chosen workflow's entries, in order
+- the loops back and their limits (3 times per `on_fail` per round by default, 3 rounds)
+- the human gates (✋ triage, entries with `gate: true`, acceptance)
 - git: the Start commit, snapshot commits, excluded paths, review ranges, the
   "before" worktree
 - the state file
@@ -112,21 +113,136 @@ implementing, writing tests and reviewing.
 
 - **Talking to the user:** agents never do. A step that needs a decision returns
   `asks`. scarn asks you, records the answer in Decisions and runs the step again.
-- **Prompts:** each step's prompt is `prompts/common.md` plus `prompts/<step>.md`,
-  rendered with the work's paths and state. To change a prompt, put your own copy
-  in `~/.config/scarn/prompts/`.
+- **Prompts:** each step's prompt is `prompts/common.md` wrapped around the step
+  file's body, rendered with the work's paths and state. To change a workflow step's
+  prompt, copy its step file (see below). The harness's own prompts (`common`,
+  `profile`, `triage`, `environment`, `chat`, `compact`) are overridden by a copy in
+  `~/.config/scarn/prompts/`.
 - **Result protocol:** the agent's final message is the report and ends with a
   ` ```json ` block. That works with any CLI that prints its answer. Reports,
   prompts and results are kept in `~/.scarn/work/<project>/<slug>/`.
 - **Final check:** test and review run as two agent processes in parallel.
   Review always runs read-only, so it judges the code, not the author's reasoning.
 
+## Steps and workflows
+
+Two kinds of files decide what scarn does:
+
+- **Steps** (`steps/<name>.md`) say *what* to do: YAML frontmatter for the harness,
+  then the prompt.
+- **Workflows** (`workflows/<name>.yaml`) say *in what order*: a list of step entries
+  with gates and loops back.
+
+scarn ships the steps `design`, `diagnose`, `implement`, `test`, `review` and
+`firedrill`, and the workflows `feature`, `bug`, `refactor` and `small`.
+
+**Lookup order.** Both are looked up in `<repo>/.scarn/steps|workflows/`, then
+`~/.config/scarn/steps|workflows/` (`$XDG_CONFIG_HOME` is honoured), then the
+shipped files. The first location that has the file wins for the whole file, nothing
+is merged. To change a shipped one, copy it and edit the copy:
+
+```sh
+scarn config --step review > .scarn/steps/review.md        # where it came from goes to stderr
+scarn config --workflow bug > ~/.config/scarn/workflows/bug.yaml
+```
+
+**A step file:**
+
+```markdown
+---
+description: Review the build loop's changes for correctness and conventions.   # required
+result: review          # required: design | diagnose | implement | test | review | firedrill | generic
+readonly: true          # optional, default false
+kb: false               # optional: inject the knowledge-base text, default false
+agent: codex            # optional
+mode: pass              # optional, for test (area | pin) and review (pass)
+---
+# Step: review, {{mode}} mode (round {{round}}, build pass {{pass}})
+…
+```
+
+`name:` is optional and must match the file name. The body gets the same
+`{{variables}}` as before (`request`, `round`, `pass`, `mode`, `mode_instructions`,
+`snapshot`, `from`, …). `result` picks how scarn reads the step's result and keeps
+the state (proof, criteria, review ranges). A step can reuse a built-in contract, so
+your own `code_review.md` with `result: review` is handled like the shipped review.
+`generic` is for anything else: the step returns `"status": "pass" | "fail"` and, on
+fail, `notes` for the step it goes back to. Any other status counts as a result that
+doesn't parse.
+
+**A workflow file:**
+
+```yaml
+description: Something that used to work, or should work, doesn't.   # required
+when: The request describes wrong behaviour, an error or a regression.   # optional, for triage
+steps:
+  - diagnose:
+      gate: true            # ✋ ask before going on
+  - implement               # a plain entry: run it, then go to the next one
+  - test:
+      on_fail: implement    # a failure goes back there…
+      max: 3                # …at most 3 times a round (default: [limits] passes)
+      on_max: ask           # then ask | stop | continue
+  - review:
+      on_fail: implement
+      agent: codex          # per-use options: agent, readonly, kb, mode
+  - firedrill:
+      on_fail: implement
+  - acceptance              # optional, and only as the last entry
+```
+
+- **Entries** are a step name, or a step name with options: `id`, `gate`,
+  `on_fail`, `max`, `on_max`, `agent`, `readonly`, `kb`, `mode`. A step used twice
+  needs an `id:` on one of them (refactor's `test: {id: pin, mode: pin}`), and
+  `on_fail` names ids.
+- **Gates** are explicit: only `gate: true` stops for approval. Design and diagnose
+  have their own dialogs. Other steps show their summary and report, with *Approve*,
+  *Give feedback and run again* or *Pause*. Without a gate, design approves on its
+  own and diagnose takes the recommended fix. Triage and acceptance always stop.
+- **Limits** are counted per edge (`test → implement`) per round. When one is
+  reached, `on_max: ask` offers *Allow N more*, *Accept as is and go on*, *Back to*
+  each gated entry before it, or *Pause*. `stop` pauses, and `resume` asks then.
+  `continue` goes on. A failed step without `on_fail` asks *Run it again*, *Go on
+  anyway* or *Pause*. A new acceptance round starts every count again.
+- **Options** resolve in this order, the last one set wins: the step's frontmatter,
+  then `[steps]` in the config, then the workflow entry. Review always runs
+  read-only, whatever sets `readonly: false`.
+- **scarn adds the rest itself:** profile and triage first, the environment check
+  after triage when there's a test entry (and whenever a test reports something
+  down), the **final check** right after the last `test`/`review` entry (both run
+  once more in parallel, on everything since Start, with that entry's options), and
+  acceptance last. `profile`, `triage`, `environment`, `final` and `acceptance` can't
+  be used as entry names.
+- **Triage** gets every workflow that loads, with its `description` and `when`, and
+  picks one. You can change it at the triage gate. Workflows that don't load are left
+  out with a warning. An escalation offers to switch to any other workflow.
+- **The chosen workflow is frozen** in the work's state, so `resume` follows the same
+  route even if the file changed. Step prompts are read each time a step runs, so
+  edits to them take effect right away.
+
+`scarn doctor` lists every workflow with its route and reports problems: steps
+without a file, unknown result contracts, `on_fail` targets outside the workflow,
+agents that aren't in `[agents]`, `readonly: false` on a review step, and old prompt
+overrides.
+
+**What changed from earlier versions:**
+- `~/.config/scarn/prompts/{design,diagnose,implement,test,review,firedrill}.md` are
+  no longer read. Move them to `~/.config/scarn/steps/` and add the frontmatter
+  (`scarn config --step <name>` shows it). `scarn doctor` points them out.
+- Triage returns `workflow` instead of `kind`.
+- `[kb] steps` is unset by default: the step frontmatter decides (design and diagnose
+  have `kb: true`, and triage is on).
+- The pass limit is counted per edge, not as one count of build passes per round.
+- Unfinished work saved by an older scarn moves to the matching shipped workflow
+  when you resume it.
+
 ## Knowledge base
 
 scarn queries [raggamuffin](../raggamuffin)'s `POST /search` (hybrid search over
 Qdrant across Confluence and Bitbucket) with the request text and the search
-terms triage proposes. It injects the best hits into the prompts of the steps
-named in `kb.steps` (triage, design and diagnose by default), up to `kb.max_chars`.
+terms triage proposes. It injects the best hits into the prompts of the steps with
+`kb: true` (triage, design and diagnose by default; `kb.steps` overrides it with a
+list), up to `kb.max_chars`.
 Every step sees the list of sources in `state.md`. Because the harness does the
 retrieval, agents that can't use MCP get the same context. Agents tagged `kb-mcp`
 are also told they can search further themselves. If the knowledge base is down,

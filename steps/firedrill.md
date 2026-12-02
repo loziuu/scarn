@@ -1,3 +1,7 @@
+---
+description: Check the criteria only a person could check, with screenshots.
+result: firedrill
+---
 # Step: manual checks
 
 Some criteria can't be proved by an automated test: a screen shows the right thing, a flow

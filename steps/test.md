@@ -1,3 +1,7 @@
+---
+description: Prove each acceptance criterion with a test on realistic data and run the suites.
+result: test
+---
 # Step: test, {{mode}} mode (round {{round}}, build pass {{pass}})
 
 Acceptance asks for proof. This step produces it: a test for every acceptance criterion, on

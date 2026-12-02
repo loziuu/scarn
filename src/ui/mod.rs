@@ -86,7 +86,23 @@ pub trait Frontend: Send + Sync {
 static FRONTEND: OnceLock<Box<dyn Frontend>> = OnceLock::new();
 
 fn fe() -> &'static dyn Frontend {
+    #[cfg(test)]
+    if let Some(f) = TEST_FRONTEND.with(|c| c.get()) {
+        return f;
+    }
     FRONTEND.get_or_init(|| Box::new(simple::Simple::default())).as_ref()
+}
+
+// Engine tests answer the dialogs from a script; each test thread has its own.
+#[cfg(test)]
+thread_local! {
+    static TEST_FRONTEND: std::cell::Cell<Option<&'static dyn Frontend>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread's frontend from now on (tests only).
+#[cfg(test)]
+pub fn set_test_frontend(f: &'static dyn Frontend) {
+    TEST_FRONTEND.with(|c| c.set(Some(f)));
 }
 
 /// Picks the frontend for this process. Call once, before anything is shown.

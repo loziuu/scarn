@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{self, Invocation};
-use crate::config::{AgentConfig, Config, StepKind};
+use crate::config::{AgentConfig, Config};
 use crate::kb::{self, Hit, Knowledge, Raggamuffin};
 use crate::prompt;
 use crate::state::project_dir;
@@ -137,7 +137,7 @@ impl ChatSession {
     pub fn new(root: PathBuf, cfg: Config, agent: Option<String>) -> Result<ChatSession> {
         let agent = match agent {
             Some(a) => a,
-            None => cfg.agent_for(StepKind::Chat)?.0.to_string(),
+            None => cfg.agent_for("chat")?.0.to_string(),
         };
         if !cfg.agents.contains_key(&agent) {
             bail!("no agent `{agent}` configured (have: {})", cfg.agents.keys().cloned().collect::<Vec<_>>().join(", "));

@@ -1,0 +1,13 @@
+description: Existing behaviour differs from what was intended.
+when: The code does something the docs, a design or the code's obvious meaning say it shouldn't.
+steps:
+  - diagnose:
+      gate: true
+  - implement
+  - test:
+      on_fail: implement
+  - review:
+      on_fail: implement
+  - firedrill:
+      on_fail: implement
+  - acceptance

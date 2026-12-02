@@ -23,6 +23,11 @@ pub struct Common {
 
 pub trait HasCommon {
     fn common(&self) -> &Common;
+    /// Checks beyond the JSON's shape; an error is handled like a block
+    /// that doesn't parse.
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 macro_rules! result {
@@ -91,7 +96,7 @@ pub struct Check {
 
 result!(ProfileResult { profile_path: String });
 result!(TriageResult {
-    kind: String,
+    workflow: String,
     evidence: String,
     touches: Vec<String>,
     criteria: Vec<String>,
@@ -124,6 +129,32 @@ result!(ReviewResult {
     unrelated_files: Vec<String>,
 });
 result!(FireDrillResult { checks: Vec<Check> });
+
+/// The `generic` contract, for any user step.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GenericResult {
+    #[serde(flatten)]
+    pub common: Common,
+    /// pass | fail
+    pub status: String,
+    /// For fail: what is wrong, for the step it goes back to.
+    pub notes: Vec<String>,
+}
+
+impl HasCommon for GenericResult {
+    fn common(&self) -> &Common {
+        &self.common
+    }
+    fn validate(&self) -> Result<()> {
+        match self.status.trim() {
+            "pass" | "fail" => Ok(()),
+            // A step that only asks hasn't decided yet.
+            _ if !self.common.asks.is_empty() => Ok(()),
+            s => bail!("`status` must be `pass` or `fail`, not `{s}`"),
+        }
+    }
+}
 
 /// The last ```json fenced block in the output, or the whole output if it
 /// is JSON.
@@ -159,8 +190,8 @@ mod tests {
 
     #[test]
     fn missing_fields_default() {
-        let r: TriageResult = parse("```json\n{\"kind\":\"bug\",\"asks\":[{\"question\":\"q?\"}]}\n```").unwrap();
-        assert_eq!(r.kind, "bug");
+        let r: TriageResult = parse("```json\n{\"workflow\":\"bug\",\"asks\":[{\"question\":\"q?\"}]}\n```").unwrap();
+        assert_eq!(r.workflow, "bug");
         assert_eq!(r.common.asks.len(), 1);
         assert!(r.criteria.is_empty());
     }

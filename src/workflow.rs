@@ -1,22 +1,29 @@
-//! The state machine: routes, the build loop, limits and the human gates.
+//! The state machine: runs the frozen workflow's entries in order, follows
+//! their `on_fail` edges within their limits, and holds the human gates.
 //! Everything deterministic lives here; agents only do the judgement work.
+//! What the steps and workflows are comes from files (`defs`).
+
+pub mod defs;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::agent::{self, Invocation};
-use crate::config::{AgentConfig, Config, StepKind};
+use crate::config::{AgentConfig, Config};
 use crate::git;
 use crate::kb::{self, Knowledge, Raggamuffin};
 use crate::prompt;
 use crate::results::*;
-use crate::state::{Kind, Next, ProofLine, State, project_dir};
+use crate::state::{Held, Pos, ProofLine, State, project_dir};
 use crate::ui::{self, Paused};
+use defs::{Contract, Entry, Layers, OnMax, Workflow};
 
 fn pause<T>() -> Result<T> {
     Err(Paused.into())
@@ -34,28 +41,40 @@ macro_rules! line {
     ($buf:expr, $($t:tt)*) => {{ let _ = writeln!($buf, $($t)*); }};
 }
 
+/// Runs one prepared step and returns the agent's output: `agent::run`,
+/// or a script in the engine tests.
+type Runner = dyn Fn(&Prepared) -> Result<String> + Send + Sync;
+
 pub struct Engine {
     pub cfg: Config,
     pub st: State,
     kb: Option<Box<dyn Knowledge + Send + Sync>>,
+    layers: Layers,
+    runner: Box<Runner>,
+    /// The last step run's summary and report, for a generic gate.
+    last: Option<(String, PathBuf)>,
 }
 
 /// One step run, before it runs.
 struct Req {
-    step: StepKind,
-    tpl: &'static str,
+    /// The step's name: its agent, its label and its report's name.
+    step: String,
+    /// A harness step (profile, triage, environment): its agent comes
+    /// from `[steps]`. Otherwise `agent` is the entry's, already resolved.
+    builtin: bool,
+    agent: Option<String>,
+    /// The prompt template, wrapped by `common.md`.
+    body: String,
     mode: String,
     schema: &'static str,
     vars: Vec<(&'static str, String)>,
     readonly: bool,
+    kb: bool,
     /// What this run must address, shown at the top of the prompt.
     feedback: Vec<String>,
 }
 
 impl Req {
-    fn new(step: StepKind, tpl: &'static str, schema: &'static str) -> Req {
-        Req { step, tpl, mode: String::new(), schema, vars: vec![], readonly: false, feedback: vec![] }
-    }
     fn mode(mut self, m: &str) -> Req {
         self.mode = m.into();
         self
@@ -75,6 +94,11 @@ impl Req {
 }
 
 struct Prepared {
+    // Read by the engine tests' scripted runner.
+    #[cfg_attr(not(test), allow(dead_code))]
+    step: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    mode: String,
     name: String,
     agent_name: String,
     agent: AgentConfig,
@@ -82,12 +106,41 @@ struct Prepared {
     prompt_file: PathBuf,
     report: PathBuf,
     readonly: bool,
+    cwd: PathBuf,
+}
+
+/// What an entry's run means for the route.
+enum Flow {
+    Pass,
+    /// The step failed; `pending` says what's wrong.
+    Fail,
+    /// Somewhere else first: the environment detour, an escalation.
+    Goto(Pos),
+}
+
+fn run_agent(p: &Prepared) -> Result<String> {
+    agent::run(&Invocation {
+        agent_name: &p.agent_name,
+        agent: &p.agent,
+        prompt: &p.prompt,
+        prompt_file: &p.prompt_file,
+        out_file: &p.report,
+        cwd: &p.cwd,
+        readonly: p.readonly,
+        label: &p.name,
+        extra_args: &[],
+    })
 }
 
 impl Engine {
     pub fn new(cfg: Config, st: State) -> Engine {
+        let layers = Layers::new(Some(&st.project));
+        Engine::with(cfg, st, layers, Box::new(run_agent))
+    }
+
+    fn with(cfg: Config, st: State, layers: Layers, runner: Box<Runner>) -> Engine {
         let kb: Option<Box<dyn Knowledge + Send + Sync>> = if cfg.kb.enabled { Some(Box::new(Raggamuffin::new(&cfg.kb))) } else { None };
-        Engine { cfg, st, kb }
+        Engine { cfg, st, kb, layers, runner, last: None }
     }
 
     fn root(&self) -> &Path {
@@ -114,27 +167,22 @@ impl Engine {
     pub fn run(&mut self) -> Result<Outcome> {
         ui::state(&self.st);
         loop {
-            if self.st.next == Next::Done {
+            if self.st.at == Pos::Done {
                 return Ok(Outcome::Done);
             }
-            let step = match self.st.next {
-                Next::Profile => self.profile(),
-                Next::Triage => self.triage(),
-                Next::Environment => self.environment(),
-                Next::Design => self.design(),
-                Next::Diagnose => self.diagnose(),
-                Next::Pin => self.run_tests("pin"),
-                Next::Implement => self.implement(),
-                Next::TestArea => self.run_tests("area"),
-                Next::ReviewPass => self.review_pass(),
-                Next::Final => self.final_check(),
-                Next::FireDrill => self.fire_drill(),
-                Next::Acceptance => self.acceptance(),
-                Next::Done => unreachable!(),
+            let step = match (self.st.held, self.st.at) {
+                (Some(h), _) => self.limit_reached(h),
+                (None, Pos::Profile) => self.profile(),
+                (None, Pos::Triage) => self.triage(),
+                (None, Pos::Environment) => self.environment(),
+                (None, Pos::Entry(i)) => self.run_entry(i),
+                (None, Pos::Final) => self.final_check(),
+                (None, Pos::Acceptance) => self.acceptance(),
+                (None, Pos::Done) => unreachable!(),
             };
             match step {
                 Ok(next) => {
-                    self.st.next = next;
+                    self.st.at = next;
                     self.save()?;
                 }
                 Err(e) if e.is::<Paused>() => {
@@ -149,9 +197,261 @@ impl Engine {
         }
     }
 
+    // ----------------------------------------------------------- the route
+
+    fn wf(&self) -> Result<&Workflow> {
+        self.st.workflow.as_ref().context("the work has no workflow yet: triage didn't finish")
+    }
+
+    fn entry(&self, i: usize) -> Result<Entry> {
+        self.wf()?.entries.get(i).cloned().with_context(|| format!("workflow `{}` has no entry {i}", self.st.workflow_name()))
+    }
+
+    /// The workflow's first entry.
+    fn start(&self) -> Pos {
+        match &self.st.workflow {
+            Some(w) if !w.entries.is_empty() => Pos::Entry(0),
+            _ => Pos::Acceptance,
+        }
+    }
+
+    /// Where entry `i` passing leads: the final check right after the last
+    /// test/review entry (D5), else the next entry, else acceptance.
+    fn after(&self, i: usize) -> Pos {
+        let Some(w) = &self.st.workflow else { return Pos::Acceptance };
+        if w.final_after() == Some(i) {
+            Pos::Final
+        } else if i + 1 < w.entries.len() {
+            Pos::Entry(i + 1)
+        } else {
+            Pos::Acceptance
+        }
+    }
+
+    fn after_final(&self) -> Pos {
+        match self.st.workflow.as_ref().and_then(|w| w.final_after().map(|a| (a, w.entries.len()))) {
+            Some((a, n)) if a + 1 < n => Pos::Entry(a + 1),
+            _ => Pos::Acceptance,
+        }
+    }
+
+    fn run_entry(&mut self, i: usize) -> Result<Pos> {
+        let e = self.entry(i)?;
+        let mut extra: Vec<String> = vec![];
+        loop {
+            self.last = None;
+            let flow = match e.contract {
+                Contract::Design => self.design(&e, &extra)?,
+                Contract::Diagnose => self.diagnose(&e, &extra)?,
+                Contract::Implement => self.implement(&e, &extra)?,
+                Contract::Test => self.test(i, &e, &extra)?,
+                Contract::Review => self.review(&e, &extra)?,
+                Contract::Firedrill => self.fire_drill(&e, &extra)?,
+                Contract::Generic => self.generic(&e, &extra)?,
+            };
+            match flow {
+                Flow::Goto(p) => return Ok(p),
+                Flow::Fail => return self.failed(i, Pos::Entry(i), self.after(i)),
+                Flow::Pass => {
+                    // Design and diagnose have their own gate dialogs.
+                    if e.gate
+                        && !matches!(e.contract, Contract::Design | Contract::Diagnose)
+                        && let Some(f) = self.gate(&e)?
+                    {
+                        extra = vec![f];
+                        continue;
+                    }
+                    return Ok(self.after(i));
+                }
+            }
+        }
+    }
+
+    /// `gate: true` on a step with no dialog of its own.
+    fn gate(&mut self, e: &Entry) -> Result<Option<String>> {
+        let mut b = String::new();
+        match &self.last {
+            Some((summary, report)) => {
+                line!(b, "{}", summary.trim());
+                line!(b);
+                line!(b, "Report: {}", report.display());
+            }
+            None => line!(b, "Nothing ran this time (skipped)."),
+        }
+        match ui::choose_in(&format!("{}: approve?", e.id), &b, &["Approve", "Give feedback and run again", "Pause"])? {
+            0 => {
+                self.log(format!("{} approved", e.id));
+                Ok(None)
+            }
+            1 => {
+                let f = ui::multiline("What should change?")?;
+                self.st.decisions.push(format!("{} feedback: {f}", e.id));
+                Ok(Some(format!("The user's feedback on your previous run: {f}")))
+            }
+            _ => pause(),
+        }
+    }
+
+    /// Entry `i` failed (or the final check failed on it): follow its
+    /// `on_fail`, or ask. `again` re-runs what failed, `go_on` skips it.
+    fn failed(&mut self, i: usize, again: Pos, go_on: Pos) -> Result<Pos> {
+        let e = self.entry(i)?;
+        if let Some(t) = &e.on_fail {
+            let j = self.wf()?.index(t).with_context(|| format!("`on_fail: {t}` isn't an entry of workflow `{}`", self.st.workflow_name()))?;
+            return self.follow(i, j, go_on);
+        }
+        let mut b = String::from("What's wrong:\n");
+        for p in &self.st.pending {
+            line!(b, "  - {p}");
+        }
+        match ui::choose_in(&format!("{} failed", e.id), &b, &["Run it again", "Go on anyway", "Pause"])? {
+            0 => Ok(again),
+            1 => {
+                self.went_on(&format!("{} failed", e.id));
+                Ok(go_on)
+            }
+            _ => pause(),
+        }
+    }
+
+    /// Going on with what a step still flagged: recorded, then dropped so
+    /// later steps don't treat it as theirs.
+    fn went_on(&mut self, why: &str) {
+        let left = std::mem::take(&mut self.st.pending);
+        self.st.decisions.push(if left.is_empty() { format!("Went on: {why}") } else { format!("Went on: {why}, leaving: {}", left.join("; ")) });
+        self.log(format!("went on: {why}"));
+    }
+
+    fn edge(&self, from: usize, to: usize) -> Result<(String, Entry)> {
+        let f = self.entry(from)?;
+        let t = self.entry(to)?;
+        Ok((format!("{}→{}", f.id, t.id), f))
+    }
+
+    /// Takes the `on_fail` edge from → to if its limit allows, else
+    /// applies `on_max`. `accept` is where going on leads.
+    fn follow(&mut self, from: usize, to: usize, accept: Pos) -> Result<Pos> {
+        let (key, f) = self.edge(from, to)?;
+        let taken = self.st.loops.get(&key).copied().unwrap_or(0);
+        let limit = f.max + self.st.loop_allowance.get(&key).copied().unwrap_or(0);
+        if taken < limit {
+            *self.st.loops.entry(key).or_default() += 1;
+            return Ok(Pos::Entry(to));
+        }
+        match f.on_max {
+            OnMax::Continue => {
+                self.went_on(&format!("{key} reached its limit ({} this round, on_max: continue)", f.max));
+                Ok(accept)
+            }
+            OnMax::Stop => {
+                self.st.held = Some(Held { from, to, accept });
+                ui::warn(&format!("{key} reached its limit ({taken} this round): paused (on_max: stop)."));
+                self.log(format!("{key}: limit reached, paused"));
+                pause()
+            }
+            OnMax::Ask => {
+                let h = Held { from, to, accept };
+                self.st.held = Some(h);
+                self.limit_reached(h)
+            }
+        }
+    }
+
+    /// The limit dialog. While it's unanswered (paused), `held` keeps it
+    /// for `resume`.
+    fn limit_reached(&mut self, h: Held) -> Result<Pos> {
+        let (key, f) = self.edge(h.from, h.to)?;
+        let taken = self.st.loops.get(&key).copied().unwrap_or(0);
+        let to = self.entry(h.to)?;
+        let mut b = format!("{key} taken {taken} times this round and it still isn't clean.\n\nWhat keeps coming back:\n");
+        for p in &self.st.pending {
+            line!(b, "  - {p}");
+        }
+        line!(b);
+        line!(b, "Recent log:");
+        for l in self.st.log.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            line!(b, "  {l}");
+        }
+        line!(b);
+        line!(b, "That usually means the approach is wrong, not the details.");
+        let gated: Vec<(usize, String)> =
+            self.wf()?.entries.iter().enumerate().take(h.from).filter(|(_, e)| e.gate).map(|(i, e)| (i, e.id.clone())).collect();
+        let mut opts = vec![format!("Allow {} more", f.max), "Accept as is and go on".to_string()];
+        opts.extend(gated.iter().map(|(_, id)| format!("Back to {id}")));
+        opts.push("Pause".into());
+        let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+        let c = ui::choose_in(&format!("{} → {}: limit reached", f.id, to.id), &b, &refs)?;
+        match c {
+            0 => {
+                *self.st.loop_allowance.entry(key.clone()).or_default() += f.max;
+                *self.st.loops.entry(key.clone()).or_default() += 1;
+                self.st.held = None;
+                self.st.decisions.push(format!("{key} limit reached: the user allowed {} more", f.max));
+                self.log(format!("{key}: {} more allowed", f.max));
+                Ok(Pos::Entry(h.to))
+            }
+            1 => {
+                self.st.held = None;
+                self.went_on(&format!("{key} limit reached, the user accepted it as is"));
+                Ok(h.accept)
+            }
+            c if c < 2 + gated.len() => {
+                let (g, id) = gated[c - 2].clone();
+                self.st.held = None;
+                // A new approach: its loops start from zero.
+                self.st.loops.clear();
+                self.st.decisions.push(format!("{key} limit reached: back to {id}"));
+                self.log(format!("{key}: limit reached, back to {id}"));
+                Ok(Pos::Entry(g))
+            }
+            _ => pause(),
+        }
+    }
+
+    /// The result asked to escalate: offer the other workflows.
+    fn escalate(&mut self, why: &str) -> Result<Option<Pos>> {
+        ui::warn(&format!("This needs more than its route: {why}"));
+        let current = self.st.workflow_name().to_string();
+        let (all, _) = defs::load_all(&self.layers, &self.cfg);
+        let others: Vec<Workflow> = all.into_iter().filter(|w| w.name != current).collect();
+        let mut opts: Vec<String> = others.iter().map(|w| format!("Switch to {}: {}", w.name, w.description)).collect();
+        opts.push("Carry on as is".into());
+        opts.push("Pause".into());
+        let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+        let c = ui::choose_in("Bigger than its route", why, &refs)?;
+        if c < others.len() {
+            let w = others[c].clone();
+            self.st.decisions.push(format!("Escalated to {}: {why}", w.name));
+            self.log(format!("escalated to {}", w.name));
+            Ok(Some(self.switch_to(w)))
+        } else if c == others.len() {
+            self.st.decisions.push(format!("Carry on despite: {why}"));
+            Ok(None)
+        } else {
+            pause()
+        }
+    }
+
+    fn escalated(&mut self, c: &Common) -> Result<Option<Pos>> {
+        match &c.escalate {
+            Some(why) => self.escalate(&why.clone()),
+            None => Ok(None),
+        }
+    }
+
+    /// Freezes another workflow into the state; the work keeps everything
+    /// else and starts at its first entry.
+    fn switch_to(&mut self, w: Workflow) -> Pos {
+        self.st.workflow = Some(w);
+        self.st.loops.clear();
+        self.st.loop_allowance.clear();
+        self.st.held = None;
+        self.start()
+    }
+
     // ---------------------------------------------------------------- agents
 
-    fn common_vars(&self, step: StepKind, agent: &AgentConfig) -> HashMap<String, String> {
+    fn common_vars(&self, kb: bool, agent: &AgentConfig) -> HashMap<String, String> {
         let st = &self.st;
         let mut v = HashMap::new();
         let mut put = |k: &str, val: String| {
@@ -170,23 +470,57 @@ impl Engine {
             if st.excluded.is_empty() { "none".into() } else { st.excluded.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ") },
         );
         put("request", st.request.clone());
-        put("kind", st.kind.map(|k| k.label()).unwrap_or("not decided").into());
+        put("kind", st.workflow.as_ref().map(|w| w.name.clone()).unwrap_or_else(|| "not decided".into()));
         put("round", st.round.to_string());
         put("pass", st.build_pass.to_string());
         put("env_notes", project_dir(&st.project).join("env.md").display().to_string());
         put("exclude_pathspec", st.excluded.iter().map(|p| format!("':(exclude){p}'")).collect::<Vec<_>>().join(" "));
-        let kb_block = if self.cfg.kb.steps.contains(&step) { kb::prompt_block(&st.context, self.cfg.kb.max_chars) } else { String::new() };
+        let kb_block = if kb { kb::prompt_block(&st.context, self.cfg.kb.max_chars) } else { String::new() };
         put("kb", kb_block);
         let mut notes = String::new();
-        if agent.has("kb-mcp") && self.cfg.kb.steps.contains(&step) {
+        if agent.has("kb-mcp") && kb {
             notes.push_str("- You also have the team's knowledge-base tools (`search_knowledge`, `find_symbol`, `symbol_relations`): search further where the context below doesn't cover something.\n");
         }
         put("agent_notes", notes);
         v
     }
 
-    fn report_name(&self, tpl: &str, mode: &str) -> String {
-        let mut base = format!("r{}p{}-{}", self.st.round, self.st.build_pass, tpl);
+    /// A harness step's request: its prompt from `prompts/`.
+    fn builtin_req(&self, step: &str, schema: &'static str) -> Result<Req> {
+        Ok(Req {
+            step: step.into(),
+            builtin: true,
+            agent: None,
+            body: prompt::template(&format!("{step}.md"))?,
+            mode: String::new(),
+            schema,
+            vars: vec![],
+            readonly: false,
+            kb: self.cfg.builtin_kb(step),
+            feedback: vec![],
+        })
+    }
+
+    /// An entry's request: the step file's body, read now (D10: bodies stay
+    /// live), with the entry's resolved options.
+    fn entry_req(&self, e: &Entry, schema: &'static str) -> Result<Req> {
+        let step = defs::load_step(&self.layers, &e.step).with_context(|| format!("entry `{}` of workflow `{}`", e.id, self.st.workflow_name()))?;
+        Ok(Req {
+            step: e.step.clone(),
+            builtin: false,
+            agent: e.agent.clone(),
+            body: step.body,
+            mode: e.mode.clone(),
+            schema,
+            vars: vec![],
+            readonly: e.readonly,
+            kb: e.kb,
+            feedback: vec![],
+        })
+    }
+
+    fn report_name(&self, step: &str, mode: &str) -> String {
+        let mut base = format!("r{}p{}-{}", self.st.round, self.st.build_pass, step);
         if !mode.is_empty() {
             base.push('-');
             base.push_str(mode);
@@ -202,8 +536,9 @@ impl Engine {
     }
 
     fn prepare(&self, req: &Req) -> Result<Prepared> {
-        let (agent_name, agent) = self.cfg.agent_for(req.step)?;
-        let mut vars = self.common_vars(req.step, agent);
+        let (agent_name, agent) =
+            if req.builtin { self.cfg.agent_for(&req.step)? } else { self.cfg.agent_named(req.agent.as_deref()).with_context(|| format!("step `{}`", req.step))? };
+        let mut vars = self.common_vars(req.kb, agent);
         vars.insert("mode".into(), req.mode.clone());
         for (k, v) in &req.vars {
             vars.insert(k.to_string(), v.clone());
@@ -217,41 +552,35 @@ impl Engine {
             },
         );
         vars.insert("schema".into(), req.schema.to_string());
-        let body = prompt::render(&prompt::template(&format!("{}.md", req.tpl))?, &vars);
+        let body = prompt::render(&req.body, &vars);
         vars.insert("body".into(), body);
         let text = prompt::render(&prompt::template("common.md")?, &vars);
 
-        let name = self.report_name(req.tpl, &req.mode);
+        let name = self.report_name(&req.step, &req.mode);
         let dir = self.st.dir();
         std::fs::create_dir_all(dir.join("reports"))?;
         std::fs::create_dir_all(dir.join("prompts"))?;
         Ok(Prepared {
+            step: req.step.clone(),
+            mode: req.mode.clone(),
             agent_name: agent_name.to_string(),
             agent: agent.clone(),
             prompt: text,
             prompt_file: dir.join("prompts").join(format!("{name}.md")),
             report: dir.join("reports").join(format!("{name}.md")),
             readonly: req.readonly,
+            cwd: self.root().to_path_buf(),
             name,
         })
     }
 
     fn execute(&self, p: &Prepared) -> Result<String> {
-        agent::run(&Invocation {
-            agent_name: &p.agent_name,
-            agent: &p.agent,
-            prompt: &p.prompt,
-            prompt_file: &p.prompt_file,
-            out_file: &p.report,
-            cwd: self.root(),
-            readonly: p.readonly,
-            label: &p.name,
-            extra_args: &[],
-        })
+        (self.runner)(p)
     }
 
-    fn parse_out<T: DeserializeOwned + Serialize>(p: &Prepared, out: &str) -> Result<T> {
+    fn parse_out<T: DeserializeOwned + Serialize + HasCommon>(p: &Prepared, out: &str) -> Result<T> {
         let t: T = parse(out)?;
+        t.validate()?;
         std::fs::write(p.report.with_extension("json"), serde_json::to_string_pretty(&t)?)?;
         Ok(t)
     }
@@ -293,7 +622,7 @@ impl Engine {
             let asks = t.common().asks.clone();
             if !asks.is_empty() && ask_rounds < self.cfg.limits.ask_rounds {
                 ask_rounds += 1;
-                let answers = self.ask_user(req.step, &asks)?;
+                let answers = self.ask_user(&req.step, &asks)?;
                 req.feedback.extend(answers);
                 self.save()?;
                 continue;
@@ -301,14 +630,15 @@ impl Engine {
             if !t.common().summary.is_empty() {
                 ui::info(t.common().summary.trim());
             }
+            self.last = Some((t.common().summary.clone(), p.report.clone()));
             return Ok((t, p.report));
         }
     }
 
-    fn ask_user(&mut self, step: StepKind, asks: &[Ask]) -> Result<Vec<String>> {
+    fn ask_user(&mut self, step: &str, asks: &[Ask]) -> Result<Vec<String>> {
         let mut answers = vec![];
         for a in asks {
-            let answer = ui::question(step.name(), a)?;
+            let answer = ui::question(step, a)?;
             let line = format!("{} → {}", a.question, answer);
             self.st.decisions.push(line.clone());
             answers.push(format!("The user decided: {line}"));
@@ -316,29 +646,8 @@ impl Engine {
         Ok(answers)
     }
 
-    fn escalate(&mut self, why: &str) -> Result<Option<Next>> {
-        ui::warn(&format!("This needs more than its route: {why}"));
-        match ui::choose_in(
-            "Bigger than its route",
-            why,
-            &["Switch to the feature route (design, then approval)", "Carry on as is", "Pause"],
-        )? {
-            0 => {
-                self.st.kind = Some(Kind::Feature);
-                self.st.decisions.push(format!("Escalated to design: {why}"));
-                self.log("escalated to design");
-                Ok(Some(Next::Design))
-            }
-            1 => {
-                self.st.decisions.push(format!("Carry on despite: {why}"));
-                Ok(None)
-            }
-            _ => pause(),
-        }
-    }
-
-    fn kb_fetch(&mut self, step: StepKind) {
-        if !self.cfg.kb.steps.contains(&step) {
+    fn kb_fetch(&mut self, step: &str, on: bool) {
+        if !on {
             return;
         }
         let Some(kb) = &self.kb else { return };
@@ -375,14 +684,14 @@ impl Engine {
         }
     }
 
-    // ----------------------------------------------------------------- steps
+    // ------------------------------------------------------- harness steps
 
-    fn profile(&mut self) -> Result<Next> {
+    fn profile(&mut self) -> Result<Pos> {
         let path = self.cfg.profile_path(self.root());
         if path.exists() {
             self.st.profile = Some(path.clone());
             self.log(format!("using profile {}", path.display()));
-            return Ok(Next::Triage);
+            return Ok(Pos::Triage);
         }
         let write_it = !self.st.profile_declined
             && ui::confirm(&format!(
@@ -400,7 +709,8 @@ impl Engine {
         } else {
             "The user doesn't want a profile checked in: analyze the project the same way and write it to that path, outside the repo."
         };
-        let req = Req::new(StepKind::Profile, "profile", SCHEMA_PROFILE)
+        let req = self
+            .builtin_req("profile", SCHEMA_PROFILE)?
             .mode("write")
             .var("profile_target", target.display().to_string())
             .var("profile", target.display().to_string())
@@ -417,20 +727,35 @@ impl Engine {
         }
         self.st.profile = Some(target.clone());
         self.log(format!("profile written to {}", target.display()));
-        Ok(Next::Triage)
+        Ok(Pos::Triage)
     }
 
-    fn triage(&mut self) -> Result<Next> {
-        self.kb_fetch(StepKind::Triage);
+    fn pick_workflow(workflows: &[Workflow]) -> Result<usize> {
+        let labels: Vec<String> = workflows.iter().map(|w| format!("{}: {}", w.name, w.description)).collect();
+        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        ui::choose("Workflow:", &refs)
+    }
+
+    fn triage(&mut self) -> Result<Pos> {
+        let kb = self.cfg.builtin_kb("triage");
+        self.kb_fetch("triage", kb);
+        let (workflows, broken) = defs::load_all(&self.layers, &self.cfg);
+        for e in &broken {
+            ui::warn(&format!("Left out of triage: {e:#}"));
+        }
+        if workflows.is_empty() {
+            bail!("no workflow loads, so triage has nothing to pick from (`scarn doctor` lists the problems)");
+        }
+        let list = defs::prompt_list(&workflows);
         let mut feedback = vec![];
         loop {
-            let req = Req::new(StepKind::Triage, "triage", SCHEMA_TRIAGE).readonly().feedback(feedback.clone());
+            let req = self.builtin_req("triage", SCHEMA_TRIAGE)?.readonly().var("workflows", list.clone()).feedback(feedback.clone());
             let (t, _) = self.invoke::<TriageResult>(req)?;
-            let mut kind = Kind::parse(&t.kind);
+            let mut pick = workflows.iter().position(|w| w.name == t.workflow.trim());
             let mut b = String::new();
-            line!(b, "Kind: {}  ({})", kind.map(|k| k.label()).unwrap_or("unknown"), t.kind);
-            if let Some(k) = kind {
-                line!(b, "Route: {}", k.route());
+            line!(b, "Workflow: {}  ({})", pick.map(|i| workflows[i].name.as_str()).unwrap_or("unknown"), t.workflow);
+            if let Some(i) = pick {
+                line!(b, "Route: {}", workflows[i].route());
             }
             if !t.touches.is_empty() {
                 line!(b, "Touches: {}", t.touches.join(", "));
@@ -442,15 +767,16 @@ impl Engine {
             for (i, c) in t.criteria.iter().enumerate() {
                 line!(b, "  {}. {c}", i + 1);
             }
-            match ui::choose_in("Triage: approve?", &b, &["Approve", "Change the kind", "Give feedback and triage again", "Pause"])? {
-                0 if kind.is_some() => {}
+            match ui::choose_in("Triage: approve?", &b, &["Approve", "Change the workflow", "Give feedback and triage again", "Pause"])? {
+                0 if pick.is_some() => {}
                 0 => {
-                    ui::warn("The kind isn't one of feature/bug/refactor/small: pick one.");
-                    kind = Some(Kind::ALL[ui::choose("Kind:", &["feature", "bug", "refactor", "small change"])?]);
+                    ui::warn(&format!("`{}` isn't one of the workflows: pick one.", t.workflow));
+                    pick = Some(Self::pick_workflow(&workflows)?);
                 }
                 1 => {
-                    kind = Some(Kind::ALL[ui::choose("Kind:", &["feature", "bug", "refactor", "small change"])?]);
-                    self.st.decisions.push(format!("Kind set by the user: {}", kind.unwrap().label()));
+                    let i = Self::pick_workflow(&workflows)?;
+                    pick = Some(i);
+                    self.st.decisions.push(format!("Workflow set by the user: {}", workflows[i].name));
                 }
                 2 => {
                     let f = ui::multiline("What should change?")?;
@@ -460,19 +786,23 @@ impl Engine {
                 }
                 _ => return pause(),
             }
-            let kind = kind.unwrap();
-            self.st.kind = Some(kind);
+            let w = workflows[pick.unwrap()].clone();
             self.st.criteria = t.criteria.clone();
             self.st.kb_queries = t.kb_queries.clone();
-            self.st.after_env = Some(kind.first());
-            self.log(format!("triage: {} ({} criteria)", kind.label(), t.criteria.len()));
+            self.log(format!("triage: {} ({} criteria)", w.name, t.criteria.len()));
+            let needs_env = w.needs_environment();
+            let first = self.switch_to(w);
             // Fetch with triage's sharper queries, for the steps after it.
-            self.kb_fetch(StepKind::Triage);
-            return Ok(Next::Environment);
+            self.kb_fetch("triage", kb);
+            if needs_env {
+                self.st.after_env = Some(first);
+                return Ok(Pos::Environment);
+            }
+            return Ok(first);
         }
     }
 
-    fn environment(&mut self) -> Result<Next> {
+    fn environment(&mut self) -> Result<Pos> {
         let env_json = project_dir(self.root()).join("env.json");
         let who = match std::fs::read_to_string(&env_json).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
             Some(v) if v["who"].is_string() => v["who"].as_str().unwrap().to_string(),
@@ -489,12 +819,12 @@ impl Engine {
         };
         let mut feedback = vec![];
         loop {
-            let req = Req::new(StepKind::Environment, "environment", SCHEMA_ENV).var("who", who.clone()).feedback(feedback.clone());
+            let req = self.builtin_req("environment", SCHEMA_ENV)?.var("who", who.clone()).feedback(feedback.clone());
             let (r, _) = self.invoke::<EnvResult>(req)?;
             self.st.env_started.extend(r.started.iter().cloned());
             if r.ok {
                 self.log("test environment is up");
-                let first = self.st.kind.map(Kind::first).unwrap_or(Next::Implement);
+                let first = self.start();
                 return Ok(self.st.after_env.take().unwrap_or(first));
             }
             let mut b = String::new();
@@ -509,54 +839,74 @@ impl Engine {
         }
     }
 
-    fn design(&mut self) -> Result<Next> {
-        self.kb_fetch(StepKind::Design);
+    // ------------------------------------------------------------ contracts
+
+    fn design(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
+        self.kb_fetch(&e.step, e.kb);
         let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
         loop {
-            let req = Req::new(StepKind::Design, "design", SCHEMA_DESIGN).feedback(feedback.clone());
+            let req = self.entry_req(e, SCHEMA_DESIGN)?.feedback(feedback.clone());
             let (d, _) = self.invoke::<DesignResult>(req)?;
-            let mut b = String::new();
-            line!(b, "Doc: {}", d.design_doc);
-            line!(b);
-            line!(b, "Decisions:");
-            for x in &d.decisions {
-                line!(b, "  - {x}");
+            if let Some(p) = self.escalated(&d.common)? {
+                return Ok(Flow::Goto(p));
             }
-            line!(b);
-            line!(b, "Acceptance criteria:");
-            for (i, c) in d.criteria.iter().enumerate() {
-                line!(b, "  {}. {c}", i + 1);
-            }
-            match ui::choose_in("Design: approve?", &b, &["Approve", "Give feedback and revise", "Pause"])? {
-                0 => {
-                    self.st.design_doc = Some(d.design_doc.clone());
-                    if !d.criteria.is_empty() {
-                        self.st.criteria = d.criteria.clone();
+            if e.gate {
+                let mut b = String::new();
+                line!(b, "Doc: {}", d.design_doc);
+                line!(b);
+                line!(b, "Decisions:");
+                for x in &d.decisions {
+                    line!(b, "  - {x}");
+                }
+                line!(b);
+                line!(b, "Acceptance criteria:");
+                for (i, c) in d.criteria.iter().enumerate() {
+                    line!(b, "  {}. {c}", i + 1);
+                }
+                match ui::choose_in("Design: approve?", &b, &["Approve", "Give feedback and revise", "Pause"])? {
+                    0 => {}
+                    1 => {
+                        let f = ui::multiline("What should change?")?;
+                        self.st.decisions.push(format!("Design feedback: {f}"));
+                        feedback = vec![format!("The user's feedback on the design: {f}")];
+                        continue;
                     }
-                    self.st.pending.clear();
-                    self.log(format!("design approved: {}", d.design_doc));
-                    return Ok(Next::Implement);
+                    _ => return pause(),
                 }
-                1 => {
-                    let f = ui::multiline("What should change?")?;
-                    self.st.decisions.push(format!("Design feedback: {f}"));
-                    feedback = vec![format!("The user's feedback on the design: {f}")];
-                }
-                _ => return pause(),
             }
+            self.st.design_doc = Some(d.design_doc.clone());
+            if !d.criteria.is_empty() {
+                self.st.criteria = d.criteria.clone();
+            }
+            self.st.pending.clear();
+            self.log(format!("design {}: {}", if e.gate { "approved" } else { "done (no gate)" }, d.design_doc));
+            return Ok(Flow::Pass);
         }
     }
 
-    fn diagnose(&mut self) -> Result<Next> {
-        self.kb_fetch(StepKind::Diagnose);
+    fn diagnose(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
+        self.kb_fetch(&e.step, e.kb);
         let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
         loop {
-            let req = Req::new(StepKind::Diagnose, "diagnose", SCHEMA_DIAGNOSE).feedback(feedback.clone());
+            let req = self.entry_req(e, SCHEMA_DIAGNOSE)?.feedback(feedback.clone());
             let (d, _) = self.invoke::<DiagnoseResult>(req)?;
-            if let Some(why) = &d.common.escalate
-                && let Some(n) = self.escalate(why)?
-            {
-                return Ok(n);
+            if let Some(p) = self.escalated(&d.common)? {
+                return Ok(Flow::Goto(p));
+            }
+            if !e.gate {
+                // The option named in the recommendation, else the first.
+                let rec = d.recommendation.to_lowercase();
+                let chosen = d
+                    .options
+                    .iter()
+                    .find(|o| !o.name.is_empty() && rec.contains(&o.name.to_lowercase()))
+                    .or(d.options.first())
+                    .cloned()
+                    .unwrap_or(FixOption { name: d.recommendation.clone(), description: String::new() });
+                self.apply_diagnosis(&d, &chosen, false);
+                return Ok(Flow::Pass);
             }
             let mut b = String::new();
             line!(b, "Failing test: {}", d.test);
@@ -575,27 +925,9 @@ impl Engine {
             let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
             let c = ui::choose_in("Diagnosis: which fix?", &b, &refs)?;
             if c < n {
-                let chosen = &d.options[c];
-                self.st.decisions.push(format!("Fix chosen: {}: {}", chosen.name, chosen.description));
-                self.st.diagnosis = Some(format!(
-                    "Reproducing test: {}\n\nRoot cause: {}\n\nSame mistake elsewhere: {}\n\nChosen fix: {}: {}",
-                    d.test,
-                    d.root_cause.trim(),
-                    if d.same_mistake_elsewhere.is_empty() { "none found".into() } else { d.same_mistake_elsewhere.join(", ") },
-                    chosen.name,
-                    chosen.description
-                ));
-                self.st.proof.push(ProofLine {
-                    criterion: "the reported bug no longer happens".into(),
-                    kind: "test".into(),
-                    evidence: d.test.clone(),
-                    data: "from diagnosis".into(),
-                    before: "fails before".into(),
-                    checked: String::new(),
-                });
-                self.st.pending.clear();
-                self.log(format!("diagnosis approved, fix: {}", chosen.name));
-                return Ok(Next::Implement);
+                let chosen = d.options[c].clone();
+                self.apply_diagnosis(&d, &chosen, true);
+                return Ok(Flow::Pass);
             } else if c == n {
                 let f = ui::multiline("What's wrong with the diagnosis?")?;
                 self.st.decisions.push(format!("Diagnosis feedback: {f}"));
@@ -606,52 +938,45 @@ impl Engine {
         }
     }
 
-    fn implement(&mut self) -> Result<Next> {
-        let used = self.st.build_pass - self.st.pass_limit_from;
-        if used >= self.cfg.limits.passes {
-            let mut b = format!("{used} build passes this round and it still isn't clean.\n\nWhat keeps coming back:\n");
-            for p in &self.st.pending {
-                line!(b, "  - {p}");
-            }
-            line!(b);
-            line!(b, "Recent log:");
-            for l in self.st.log.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                line!(b, "  {l}");
-            }
-            line!(b);
-            line!(b, "That usually means the approach is wrong, not the details.");
-            match ui::choose_in(
-                "Pass limit reached",
-                &b,
-                &["Back to the design / diagnosis", "Keep going (restart the pass limit)", "Pause"],
-            )? {
-                0 => {
-                    self.st.decisions.push("Pass limit hit: back to design/diagnosis".into());
-                    return Ok(if self.st.kind == Some(Kind::Bug) { Next::Diagnose } else { Next::Design });
-                }
-                1 => {
-                    self.st.pass_limit_from = self.st.build_pass;
-                    self.log(format!("pass limit restarts after pass {}: the user chose to keep going", self.st.build_pass));
-                }
-                _ => return pause(),
-            }
-        }
+    fn apply_diagnosis(&mut self, d: &DiagnoseResult, chosen: &FixOption, by_user: bool) {
+        self.st.decisions.push(format!("Fix chosen{}: {}: {}", if by_user { "" } else { " (no gate: the recommendation)" }, chosen.name, chosen.description));
+        self.st.diagnosis = Some(format!(
+            "Reproducing test: {}\n\nRoot cause: {}\n\nSame mistake elsewhere: {}\n\nChosen fix: {}: {}",
+            d.test,
+            d.root_cause.trim(),
+            if d.same_mistake_elsewhere.is_empty() { "none found".into() } else { d.same_mistake_elsewhere.join(", ") },
+            chosen.name,
+            chosen.description
+        ));
+        self.st.proof.push(ProofLine {
+            criterion: "the reported bug no longer happens".into(),
+            kind: "test".into(),
+            evidence: d.test.clone(),
+            data: "from diagnosis".into(),
+            before: "fails before".into(),
+            checked: String::new(),
+        });
+        self.st.pending.clear();
+        self.log(format!("diagnosis {}, fix: {}", if by_user { "approved" } else { "done (no gate)" }, chosen.name));
+    }
+
+    fn implement(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
         self.st.build_pass += 1;
         self.save()?;
-        let req = Req::new(StepKind::Implement, "implement", SCHEMA_IMPLEMENT).feedback(self.st.pending.clone());
+        let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
+        let req = self.entry_req(e, SCHEMA_IMPLEMENT)?.feedback(feedback);
         let (r, _) = self.invoke::<ImplementResult>(req)?;
-        if let Some(why) = &r.common.escalate
-            && let Some(n) = self.escalate(why)?
-        {
-            return Ok(n);
+        if let Some(p) = self.escalated(&r.common)? {
+            return Ok(Flow::Goto(p));
         }
         let what = if self.st.pending.is_empty() { "built" } else { "fixed" };
         self.st.pending.clear();
         self.log(format!("build pass {}: {what}; {}", self.st.build_pass, r.changed_files.join(", ")));
-        Ok(Next::TestArea)
+        Ok(Flow::Pass)
     }
 
-    fn test_req(&self, mode: &str) -> Req {
+    fn test_req(&self, e: &Entry, mode: &str) -> Result<Req> {
         let before = self.st.dir().join("before");
         let instructions = match mode {
             "pin" => format!(
@@ -685,7 +1010,7 @@ impl Engine {
                 before = before.display()
             ),
         };
-        Req::new(StepKind::Test, "test", SCHEMA_TEST).mode(mode).var("mode_instructions", instructions)
+        Ok(self.entry_req(e, SCHEMA_TEST)?.mode(mode).var("mode_instructions", instructions))
     }
 
     fn apply_test(&mut self, r: &TestResult, mode: &str) {
@@ -716,37 +1041,39 @@ impl Engine {
         ));
     }
 
-    fn run_tests(&mut self, mode: &str) -> Result<Next> {
+    fn test(&mut self, i: usize, e: &Entry, extra: &[String]) -> Result<Flow> {
+        let mode = e.mode.clone();
         let before = self.st.dir().join("before");
         git::worktree_add(self.root(), &before, &self.st.start.clone())?;
-        let res = self.invoke::<TestResult>(self.test_req(mode));
+        // What a failure sent here (on_fail: test) is this run's feedback.
+        let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
+        let res = self.test_req(e, &mode).and_then(|r| self.invoke::<TestResult>(r.feedback(feedback)));
         git::worktree_remove(self.root(), &before);
         let (r, _) = res?;
-        let here = if mode == "pin" { Next::Pin } else { Next::TestArea };
-        if let Some(why) = &r.common.escalate
-            && let Some(n) = self.escalate(why)?
-        {
-            return Ok(n);
+        if let Some(p) = self.escalated(&r.common)? {
+            return Ok(Flow::Goto(p));
         }
         if !r.env_down.is_empty() {
             self.log(format!("test environment down: {}", r.env_down.iter().map(|m| m.what.as_str()).collect::<Vec<_>>().join(", ")));
-            self.st.after_env = Some(here);
-            return Ok(Next::Environment);
+            self.st.after_env = Some(Pos::Entry(i));
+            return Ok(Flow::Goto(Pos::Environment));
         }
-        self.apply_test(&r, mode);
-        if !r.code_failures.is_empty() {
-            if mode == "pin" {
-                ui::warn("Pinned tests fail on the unchanged code: the pinning step should have fixed its own tests.");
-                self.st.pending = r.code_failures.iter().map(|f| format!("Pinned test failing before any change: {f}")).collect();
-                return Ok(Next::Pin);
-            }
+        self.apply_test(&r, &mode);
+        if r.code_failures.is_empty() {
+            self.st.pending.clear();
+            return Ok(Flow::Pass);
+        }
+        if mode == "pin" {
+            ui::warn("Pinned tests fail on the unchanged code: the pinning step should have fixed its own tests.");
+            self.st.pending = r.code_failures.iter().map(|f| format!("Pinned test failing before any change: {f}")).collect();
+        } else {
             self.st.pending = r.code_failures.iter().map(|f| format!("Test failure: {f}")).collect();
-            return Ok(Next::Implement);
         }
-        Ok(if mode == "pin" { Next::Implement } else { Next::ReviewPass })
+        Ok(Flow::Fail)
     }
 
-    fn review_req(&self, mode: &str, snapshot: &str) -> Req {
+    fn review_req(&self, e: &Entry, mode: &str, snapshot: &str) -> Result<Req> {
         let from = if mode == "final" { self.st.start.clone() } else { self.st.reviewed.clone().unwrap_or_else(|| self.st.start.clone()) };
         let instructions = if mode == "final" {
             "**Final mode**: everything since Start, whatever earlier passes covered. A fix can break something elsewhere.".to_string()
@@ -763,13 +1090,15 @@ impl Engine {
             }
             s
         };
-        Req::new(StepKind::Review, "review", SCHEMA_REVIEW)
+        Ok(self
+            .entry_req(e, SCHEMA_REVIEW)?
             .mode(mode)
+            // Review always runs read-only, whatever is set (D7).
             .readonly()
             .var("snapshot", snapshot)
             .var("from", from)
             .var("mode_instructions", instructions)
-            .feedback(self.st.pending.clone())
+            .feedback(self.st.pending.clone()))
     }
 
     /// Returns true when the review asks for fixes.
@@ -795,63 +1124,107 @@ impl Engine {
         }
     }
 
-    fn review_pass(&mut self) -> Result<Next> {
+    fn review(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
         let s = git::snapshot(self.root())?;
-        let (r, report) = self.invoke::<ReviewResult>(self.review_req("pass", &s))?;
-        Ok(if self.apply_review(&r, report, &s, "pass") { Next::Implement } else { Next::Final })
+        let mut req = self.review_req(e, &e.mode, &s)?;
+        req.feedback.extend(extra.iter().cloned());
+        let (r, report) = self.invoke::<ReviewResult>(req)?;
+        if let Some(p) = self.escalated(&r.common)? {
+            return Ok(Flow::Goto(p));
+        }
+        Ok(if self.apply_review(&r, report, &s, &e.mode) { Flow::Fail } else { Flow::Pass })
     }
 
-    fn final_check(&mut self) -> Result<Next> {
+    /// The workflow's last test and review entries once more, in parallel,
+    /// on everything since Start (D5).
+    fn final_check(&mut self) -> Result<Pos> {
+        let w = self.wf()?.clone();
+        let (ti, ri) = w.final_entries();
+        let te = ti.map(|i| w.entries[i].clone());
+        let re = ri.map(|i| w.entries[i].clone());
         let s = git::snapshot(self.root())?;
-        let test = self.prepare(&self.test_req("final"))?;
-        let review = self.prepare(&self.review_req("final", &s))?;
-        ui::step(&format!("final check: test → {}, review → {} (in parallel)", test.agent_name, review.agent_name));
+        let test = match &te {
+            Some(e) => Some(self.prepare(&self.test_req(e, "final")?)?),
+            None => None,
+        };
+        let review = match &re {
+            Some(e) => Some(self.prepare(&self.review_req(e, "final", &s)?)?),
+            None => None,
+        };
+        let parts: Vec<String> = [test.as_ref().map(|p| format!("test → {}", p.agent_name)), review.as_ref().map(|p| format!("review → {}", p.agent_name))]
+            .into_iter()
+            .flatten()
+            .collect();
+        ui::step(&format!("final check: {}{}", parts.join(", "), if parts.len() > 1 { " (in parallel)" } else { "" }));
         let (t_out, r_out) = std::thread::scope(|sc| {
-            let t = sc.spawn(|| self.execute(&test));
-            let r = sc.spawn(|| self.execute(&review));
-            (t.join().expect("test thread"), r.join().expect("review thread"))
+            let t = test.as_ref().map(|p| sc.spawn(|| self.execute(p)));
+            let r = review.as_ref().map(|p| sc.spawn(|| self.execute(p)));
+            (t.map(|h| h.join().expect("test thread")), r.map(|h| h.join().expect("review thread")))
         });
 
         // Anything that failed, didn't parse or has questions runs again on
         // its own, where the usual retry and ask handling applies.
-        let t: TestResult = match t_out.and_then(|o| Self::parse_out::<TestResult>(&test, &o)) {
-            Ok(t) if t.common.asks.is_empty() => t,
-            _ => self.invoke::<TestResult>(self.test_req("final"))?.0,
+        let t: Option<TestResult> = match (&te, &test, t_out) {
+            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<TestResult>(p, &o)) {
+                Ok(t) if t.common.asks.is_empty() => t,
+                _ => self.invoke::<TestResult>(self.test_req(e, "final")?)?.0,
+            }),
+            _ => None,
         };
-        let (r, r_report): (ReviewResult, PathBuf) = match r_out.and_then(|o| Self::parse_out::<ReviewResult>(&review, &o)) {
-            Ok(r) if r.common.asks.is_empty() => (r, review.report.clone()),
-            _ => self.invoke::<ReviewResult>(self.review_req("final", &s))?,
+        let r: Option<(ReviewResult, PathBuf)> = match (&re, &review, r_out) {
+            (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<ReviewResult>(p, &o)) {
+                Ok(r) if r.common.asks.is_empty() => (r, p.report.clone()),
+                _ => self.invoke::<ReviewResult>(self.review_req(e, "final", &s)?)?,
+            }),
+            _ => None,
         };
 
-        if !t.env_down.is_empty() {
-            self.st.after_env = Some(Next::Final);
+        if let Some(t) = &t
+            && !t.env_down.is_empty()
+        {
+            self.st.after_env = Some(Pos::Final);
             self.log("final check: test environment down");
-            return Ok(Next::Environment);
+            return Ok(Pos::Environment);
         }
-        self.apply_test(&t, "final");
-        let needs_fixes = self.apply_review(&r, r_report, &s, "final");
-        if !t.code_failures.is_empty() {
+        if let Some(t) = &t {
+            self.apply_test(t, "final");
+        }
+        let needs_fixes = match r {
+            Some((r, report)) => self.apply_review(&r, report, &s, "final"),
+            None => {
+                self.st.pending.clear();
+                false
+            }
+        };
+        let test_failed = t.as_ref().is_some_and(|t| !t.code_failures.is_empty());
+        if let Some(t) = &t {
             self.st.pending.extend(t.code_failures.iter().map(|f| format!("Test failure: {f}")));
         }
-        if needs_fixes || !t.code_failures.is_empty() {
-            return Ok(Next::Implement);
+        if !needs_fixes && !test_failed {
+            self.log("final check clean");
+            return Ok(self.after_final());
         }
-        self.log("final check clean");
-        Ok(Next::FireDrill)
+        // Both failed: whichever on_fail target comes first in the workflow.
+        let target = |i: usize| w.entries[i].on_fail.as_deref().and_then(|t| w.index(t)).unwrap_or(usize::MAX);
+        let failing = [if needs_fixes { ri } else { None }, if test_failed { ti } else { None }];
+        let i = failing.into_iter().flatten().min_by_key(|&i| target(i)).expect("something failed");
+        self.failed(i, Pos::Final, self.after_final())
     }
 
-    fn fire_drill(&mut self) -> Result<Next> {
+    fn fire_drill(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
         let manual: Vec<ProofLine> = self.st.proof.iter().filter(|p| p.kind == "manual").cloned().collect();
         if manual.is_empty() {
-            return Ok(Next::Acceptance);
+            return Ok(Flow::Pass);
         }
-        let (name, agent) = self.cfg.agent_for(StepKind::Firedrill)?;
+        let (name, agent) = self.cfg.agent_named(e.agent.as_deref())?;
         if !agent.has("browser") {
+            let name = name.to_string();
             self.log(format!(
-                "{} manual criteria stay manual: agent `{name}` (firedrill) has no `browser` capability",
-                manual.len()
+                "{} manual criteria stay manual: agent `{name}` ({}) has no `browser` capability",
+                manual.len(),
+                e.id
             ));
-            return Ok(Next::Acceptance);
+            return Ok(Flow::Pass);
         }
         let mut b = String::new();
         for m in &manual {
@@ -859,10 +1232,16 @@ impl Engine {
         }
         if !ui::confirm_in("Manual checks: let the agent launch the app (servers, test data, a browser) to check these?", &b)? {
             self.log("manual checks left to the user");
-            return Ok(Next::Acceptance);
+            return Ok(Flow::Pass);
         }
         let list = manual.iter().map(|m| format!("- {} (steps: {})", m.criterion, m.evidence)).collect::<Vec<_>>().join("\n");
-        let (r, _) = self.invoke::<FireDrillResult>(Req::new(StepKind::Firedrill, "firedrill", SCHEMA_FIREDRILL).var("manual", list))?;
+        let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
+        let req = self.entry_req(e, SCHEMA_FIREDRILL)?.var("manual", list).feedback(feedback);
+        let (r, _) = self.invoke::<FireDrillResult>(req)?;
+        if let Some(p) = self.escalated(&r.common)? {
+            return Ok(Flow::Goto(p));
+        }
         let snap = git::snapshot(self.root()).unwrap_or_default();
         let mut failed = vec![];
         for c in &r.checks {
@@ -875,14 +1254,36 @@ impl Engine {
         }
         self.log(format!("manual checks: {} ok, {} failed", r.checks.len() - failed.len(), failed.len()));
         if failed.is_empty() {
-            Ok(Next::Acceptance)
+            self.st.pending.clear();
+            Ok(Flow::Pass)
         } else {
             self.st.pending = failed;
-            Ok(Next::Implement)
+            Ok(Flow::Fail)
         }
     }
 
-    fn acceptance(&mut self) -> Result<Next> {
+    /// Any user step: `status` pass or fail, `notes` for the step a
+    /// failure goes back to.
+    fn generic(&mut self, e: &Entry, extra: &[String]) -> Result<Flow> {
+        self.kb_fetch(&e.step, e.kb);
+        let mut feedback = self.st.pending.clone();
+        feedback.extend(extra.iter().cloned());
+        let req = self.entry_req(e, SCHEMA_GENERIC)?.feedback(feedback);
+        let (r, _) = self.invoke::<GenericResult>(req)?;
+        if let Some(p) = self.escalated(&r.common)? {
+            return Ok(Flow::Goto(p));
+        }
+        if r.status.trim() == "pass" {
+            self.st.pending.clear();
+            self.log(format!("{}: pass", e.id));
+            return Ok(Flow::Pass);
+        }
+        self.st.pending = if r.notes.is_empty() { vec![format!("{} failed: {}", e.id, r.common.summary.trim())] } else { r.notes.clone() };
+        self.log(format!("{}: fail: {}", e.id, self.st.pending.join("; ")));
+        Ok(Flow::Fail)
+    }
+
+    fn acceptance(&mut self) -> Result<Pos> {
         let st = &self.st;
         let mut b = String::new();
         if let Some(d) = &st.design_doc {
@@ -949,49 +1350,37 @@ impl Engine {
                 self.st.round
             ));
         }
-        let c = ui::choose(
-            "Where should it go back to?",
-            &[
-                "Implement: behaviour missing or wrong (then the whole build loop)",
-                "Tests: works, but proof is missing, weak or on unrealistic data",
-                "Review: works, but needs cleaning",
-                "Diagnosis: the bug's cause was misread",
-                "Design: a criterion was wrong or the scope changed",
-                "Pause",
-            ],
-        )?;
-        let next = match c {
-            0 => Next::Implement,
-            1 => Next::TestArea,
-            2 => Next::ReviewPass,
-            3 => Next::Diagnose,
-            4 => Next::Design,
-            _ => return pause(),
-        };
+        let entries = self.wf()?.entries.clone();
+        let mut opts: Vec<String> = entries.iter().map(|e| format!("{}: {}", e.id, e.description)).collect();
+        opts.push("Pause".into());
+        let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
+        let c = ui::choose("Where should it go back to?", &refs)?;
+        let Some(back) = entries.get(c) else { return pause() };
         self.st.round += 1;
         self.st.build_pass = 0;
-        self.st.pass_limit_from = 0;
+        // A new round: every loop counter starts again.
+        self.st.loops.clear();
+        self.st.loop_allowance.clear();
         self.st.pending = vec![format!("Acceptance (round {}) sent back: {f}", self.st.round - 1)];
         self.st.decisions.push(format!("Acceptance round {} rejected: {f}", self.st.round - 1));
-        self.log(format!("acceptance rejected, back to {next:?}: {f}"));
-        Ok(next)
+        self.log(format!("acceptance rejected, back to {}: {f}", back.id));
+        Ok(Pos::Entry(c))
     }
 
-    fn done(&mut self) -> Result<Next> {
+    fn done(&mut self) -> Result<Pos> {
         self.log("accepted");
         let profile_in_repo = self.st.profile.as_ref().is_some_and(|p| git::relative(self.root(), p).is_some());
         if profile_in_repo && !self.st.profile_declined {
             let target = self.st.profile.clone().unwrap();
-            let req = Req::new(StepKind::Profile, "profile", SCHEMA_PROFILE)
-                .mode("update")
-                .var("profile_target", target.display().to_string())
-                .var(
+            let req = self.builtin_req("profile", SCHEMA_PROFILE).map(|r| {
+                r.mode("update").var("profile_target", target.display().to_string()).var(
                     "mode_instructions",
                     "**Update mode**: this work is accepted. Add what it taught about the project (a new convention, a new \
                      module, a decision that applies beyond it), fix anything stale, move the \"Updated\" line. Change only \
                      what changed, and list your changes in the report.",
-                );
-            if let Err(e) = self.invoke::<ProfileResult>(req) {
+                )
+            });
+            if let Err(e) = req.and_then(|r| self.invoke::<ProfileResult>(r)) {
                 ui::warn(&format!("profile update skipped: {e:#}"));
             } else {
                 ui::info("The profile changed: review it with the rest of the diff.");
@@ -1000,14 +1389,14 @@ impl Engine {
         if !self.st.env_started.is_empty() {
             ui::warn(&format!("Started for the tests during this work: {} (stop them if you don't need them)", self.st.env_started.join(", ")));
         }
-        Ok(Next::Done)
+        Ok(Pos::Done)
     }
 }
 
 const SCHEMA_PROFILE: &str = r#"{"summary": "", "asks": [], "escalate": null, "profile_path": "path written"}"#;
 const SCHEMA_TRIAGE: &str = r#"{"summary": "", "asks": [], "escalate": null,
- "kind": "feature | bug | refactor | small",
- "evidence": "what in the code makes it that kind (and the knowledge-base pages that bear on it, with URLs)",
+ "workflow": "one of the workflow names listed above",
+ "evidence": "what in the code makes it fit that workflow (and the knowledge-base pages that bear on it, with URLs)",
  "touches": ["layer: main files"],
  "criteria": ["each provable by a test or a measurement"],
  "kb_queries": ["2-5 precise searches for this area"]}"#;
@@ -1042,3 +1431,6 @@ const SCHEMA_REVIEW: &str = r#"{"summary": "", "asks": [], "escalate": null,
  "unrelated_files": []}"#;
 const SCHEMA_FIREDRILL: &str = r#"{"summary": "", "asks": [], "escalate": null,
  "checks": [{"criterion": "", "steps": "", "screenshot": "path", "ok": true, "note": ""}]}"#;
+const SCHEMA_GENERIC: &str = r#"{"summary": "", "asks": [], "escalate": null,
+ "status": "pass | fail",
+ "notes": ["for fail: what is wrong, for the step it goes back to"]}"#;

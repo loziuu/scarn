@@ -5,7 +5,7 @@ files, not chat; other agents may have done the earlier steps and will do the la
 ## Ground rules
 
 - Git root: `{{git_root}}`. Run every git command from there (`cd {{git_root}} && …`).
-- Workflow state: `{{state_md}}`. Read it first: request, kind, acceptance criteria,
+- Workflow state: `{{state_md}}`. Read it first: request, workflow, acceptance criteria,
   proof so far, decisions, knowledge-base sources, log. Never edit it; the harness owns it.
 - Project profile: `{{profile}}`. Work the project's way: its layers, conventions, test style.
 - The work started at commit `{{start}}`. Its changes are `git diff {{start}}` plus untracked

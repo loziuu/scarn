@@ -1,0 +1,718 @@
+//! Engine tests: a scripted frontend answers the dialogs, a scripted runner
+//! stands in for the agents, and each test works in its own temp git repo.
+//! The expected sequences are the ones the engine before workflows took
+//! (`Engine::run` matching on `Next`), traced from its code.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::config::{AgentConfig, OutputFormat, PromptVia};
+use crate::ui::Frontend;
+
+#[derive(Default)]
+struct Script {
+    /// What happened, in order: agent runs (`step` or `step:mode`) and
+    /// dialogs (`? <title>`).
+    seq: Mutex<Vec<String>>,
+    warnings: Mutex<Vec<String>>,
+    /// Agent results by `step:mode` or `step`, used once each.
+    outputs: Mutex<HashMap<String, VecDeque<Value>>>,
+    /// Dialog answers: the first whose key is in the title is used once.
+    answers: Mutex<Vec<(String, usize)>>,
+    /// The last prompt and agent per `step:mode`.
+    prompts: Mutex<HashMap<String, (String, String)>>,
+}
+
+impl Script {
+    fn answer(&self, title: &str, default: Option<usize>) -> usize {
+        let mut a = self.answers.lock().unwrap();
+        if let Some(i) = a.iter().position(|(k, _)| title.contains(k.as_str())) {
+            return a.remove(i).1;
+        }
+        default.unwrap_or_else(|| panic!("unscripted dialog: {title}"))
+    }
+
+    fn default_answer(title: &str) -> Option<usize> {
+        let approve = ["Triage: approve?", "Design: approve?", "Diagnosis: which fix?", "Who gets the test environment"];
+        (approve.iter().any(|t| title.starts_with(t)) || title.ends_with(": approve?")).then_some(0)
+    }
+}
+
+struct FakeUi(Arc<Script>);
+
+impl Frontend for FakeUi {
+    fn step(&self, _: &str) {}
+    fn info(&self, _: &str) {}
+    fn warn(&self, text: &str) {
+        self.0.warnings.lock().unwrap().push(text.to_string());
+    }
+    fn panel(&self, _: &str, _: &str) {}
+    fn choose(&self, title: &str, _: &str, options: &[&str]) -> Result<usize> {
+        self.0.seq.lock().unwrap().push(format!("? {title}"));
+        let i = self.0.answer(title, Script::default_answer(title));
+        assert!(i < options.len(), "{title}: answer {i} of {options:?}");
+        Ok(i)
+    }
+    fn confirm(&self, title: &str, _: &str) -> Result<bool> {
+        self.0.seq.lock().unwrap().push(format!("? {title}"));
+        Ok(self.0.answer(title, Some(1)) == 1)
+    }
+    fn input(&self, _: &str) -> Result<String> {
+        Ok(String::new())
+    }
+    fn multiline(&self, _: &str) -> Result<String> {
+        Ok("not like that".into())
+    }
+    fn question(&self, _: &str, ask: &Ask) -> Result<String> {
+        Ok(ask.recommendation.clone().or_else(|| ask.options.first().cloned()).unwrap_or_else(|| "yes".into()))
+    }
+    fn agent_started(&self, _: &str, _: &str) {}
+    fn agent_line(&self, _: &str, _: &str) {}
+    fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<f64>) {}
+    fn state(&self, _: &State) {}
+    fn finish(&self, _: &str, _: bool) {}
+    fn chat_read(&self) -> Option<String> {
+        None
+    }
+    fn chat_message(&self, _: &str, _: &str, _: &str) {}
+    fn chat_info(&self, _: &str, _: bool, _: usize, _: f64) {}
+    fn chat_clear(&self) {}
+    fn workflow_active(&self, _: bool) {}
+    fn side_chat(&self) -> bool {
+        false
+    }
+    fn close(&self, _: &str) {}
+}
+
+fn default_output(step: &str) -> Value {
+    match step {
+        "triage" => json!({"workflow": "feature", "criteria": ["it works"]}),
+        "environment" => json!({"ok": true}),
+        "design" => json!({"design_doc": "docs/x.md", "criteria": ["it works"]}),
+        "diagnose" => json!({"test": "t", "options": [{"name": "minimal", "description": "d"}], "recommendation": "minimal"}),
+        "profile" | "implement" | "test" | "review" | "firedrill" => json!({}),
+        _ => json!({"status": "pass"}),
+    }
+}
+
+struct H {
+    script: Arc<Script>,
+    repo: tempfile::TempDir,
+}
+
+const ACCEPT: &str = "? Acceptance: req: is the work done correctly?";
+
+fn git(root: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git").current_dir(root).args(args).output().unwrap().status.success();
+    assert!(ok, "git {args:?}");
+}
+
+impl H {
+    fn new() -> H {
+        let script = Arc::new(Script::default());
+        ui::set_test_frontend(Box::leak(Box::new(FakeUi(script.clone()))));
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        git(root, &["init", "-q"]);
+        std::fs::create_dir_all(root.join(".scarn")).unwrap();
+        std::fs::write(root.join(".scarn/profile.md"), "# profile\n").unwrap();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        std::fs::create_dir_all(project_dir(root)).unwrap();
+        std::fs::write(project_dir(root).join("env.json"), r#"{"who":"the user"}"#).unwrap();
+        H { script, repo }
+    }
+
+    fn root(&self) -> &Path {
+        self.repo.path()
+    }
+
+    /// A file in the repo layer (`.scarn/...`).
+    fn file(&self, rel: &str, text: &str) {
+        let p = self.root().join(".scarn").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn out(&self, key: &str, v: Value) -> &H {
+        self.script.outputs.lock().unwrap().entry(key.into()).or_default().push_back(v);
+        self
+    }
+
+    fn answer(&self, title: &str, i: usize) -> &H {
+        self.script.answers.lock().unwrap().push((title.into(), i));
+        self
+    }
+
+    fn state(&self) -> State {
+        State {
+            slug: format!("t-{}", self.root().file_name().unwrap().to_string_lossy()),
+            request: "req".into(),
+            project: self.root().to_path_buf(),
+            start: crate::git::head(self.root()).unwrap(),
+            round: 1,
+            ..Default::default()
+        }
+    }
+
+    fn cfg(&self) -> Config {
+        let mut cfg = Config::load(None).unwrap();
+        cfg.kb.enabled = false;
+        let fake = |caps: Vec<String>| AgentConfig {
+            command: "true".into(),
+            args: vec![],
+            readonly_args: None,
+            prompt_via: PromptVia::Stdin,
+            output: OutputFormat::Text,
+            resume: None,
+            chat_args: vec![],
+            capabilities: caps,
+            env: Default::default(),
+        };
+        cfg.agents.insert("fake".into(), fake(vec!["browser".into()]));
+        cfg.agents.insert("other".into(), fake(vec![]));
+        cfg.default_agent = "fake".into();
+        cfg
+    }
+
+    fn engine(&self, st: State) -> Engine {
+        self.engine_with(self.cfg(), st)
+    }
+
+    fn engine_with(&self, cfg: Config, st: State) -> Engine {
+        let script = self.script.clone();
+        let runner = move |p: &Prepared| -> Result<String> {
+            let key = if p.mode.is_empty() { p.step.clone() } else { format!("{}:{}", p.step, p.mode) };
+            script.seq.lock().unwrap().push(key.clone());
+            script.prompts.lock().unwrap().insert(key.clone(), (p.prompt.clone(), p.agent_name.clone()));
+            let mut outs = script.outputs.lock().unwrap();
+            let v = [key.as_str(), p.step.as_str()]
+                .iter()
+                .find_map(|k| outs.get_mut(*k).and_then(|q| q.pop_front()))
+                .unwrap_or_else(|| default_output(&p.step));
+            Ok(format!("report\n```json\n{v}\n```\n"))
+        };
+        let layers = Layers { repo: Some(self.root().join(".scarn")), global: None };
+        Engine::with(cfg, st, layers, Box::new(runner))
+    }
+
+    /// Runs new work from the start; returns the engine to look at.
+    fn run(&self) -> (Outcome, Engine) {
+        let mut e = self.engine(self.state());
+        let o = e.run().unwrap();
+        (o, e)
+    }
+
+    /// The sequence, with the final check's parallel pair as `final`.
+    fn seq(&self) -> Vec<String> {
+        let raw = std::mem::take(&mut *self.script.seq.lock().unwrap());
+        let mut out = vec![];
+        let mut i = 0;
+        while i < raw.len() {
+            let pair = raw.get(i + 1).map(|n| [raw[i].as_str(), n.as_str()]);
+            if matches!(pair, Some(["test:final", "review:final"]) | Some(["review:final", "test:final"])) {
+                out.push("final".to_string());
+                i += 2;
+            } else {
+                // A workflow with only one of them runs it alone.
+                out.push(if raw[i].ends_with(":final") { "final".to_string() } else { raw[i].clone() });
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn prompt(&self, key: &str) -> (String, String) {
+        self.script.prompts.lock().unwrap().get(key).cloned().unwrap_or_else(|| panic!("{key} didn't run"))
+    }
+}
+
+fn v(s: &[&str]) -> Vec<String> {
+    s.iter().map(|x| x.to_string()).collect()
+}
+
+/// The part every shipped workflow shares, from implement to the end.
+fn tail() -> Vec<&'static str> {
+    vec!["implement", "test:area", "review:pass", "final", ACCEPT, "profile:update"]
+}
+
+fn with_head(head: &[&'static str], rest: Vec<&'static str>) -> Vec<String> {
+    let mut all = vec!["triage", "? Triage: approve?", "environment"];
+    all.extend_from_slice(head);
+    all.extend(rest);
+    v(&all)
+}
+
+// -------------------------------------------- 1. the shipped workflows
+
+#[test]
+fn feature_happy_path_gates_design_only() {
+    let h = H::new();
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Done));
+    assert_eq!(h.seq(), with_head(&["design", "? Design: approve?"], tail()));
+    assert_eq!(e.st.workflow.as_ref().unwrap().name, "feature");
+    assert_eq!(e.st.at, Pos::Done);
+    assert_eq!(e.st.build_pass, 1);
+}
+
+#[test]
+fn bug_happy_path_gates_diagnose_only() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "bug"}));
+    let (_, e) = h.run();
+    assert_eq!(h.seq(), with_head(&["diagnose", "? Diagnosis: which fix?"], tail()));
+    assert!(e.st.diagnosis.as_ref().unwrap().contains("Chosen fix: minimal"));
+    assert_eq!(e.st.proof[0].criterion, "the reported bug no longer happens");
+}
+
+#[test]
+fn refactor_pins_first_and_small_goes_straight_to_the_loop() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "refactor"}));
+    h.run();
+    assert_eq!(h.seq(), with_head(&["test:pin"], tail()));
+
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}));
+    h.run();
+    assert_eq!(h.seq(), with_head(&[], tail()));
+}
+
+#[test]
+fn a_test_failure_and_a_review_fix_go_back_to_implement() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}))
+        .out("test:area", json!({"code_failures": ["t1 fails"]}))
+        .out("review:pass", json!({"fixes": [{"file": "a.rs", "problem": "p", "fix": "f"}]}));
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(
+            &["implement", "test:area", "implement", "test:area", "review:pass", "implement", "test:area", "review:pass"],
+            vec!["final", ACCEPT, "profile:update"]
+        )
+    );
+    assert_eq!(e.st.build_pass, 3);
+    // The failure reached implement as what to address.
+    assert!(h.prompt("implement").0.contains("What to address in this run"));
+}
+
+#[test]
+fn a_final_check_failure_and_a_firedrill_failure_go_back_to_implement() {
+    let h = H::new();
+    let manual = json!({"proof": [{"criterion": "looks right", "kind": "manual", "evidence": "open it"}]});
+    h.out("triage", json!({"workflow": "small"}))
+        .out("test:area", manual)
+        .out("test:final", json!({"code_failures": ["late failure"]}))
+        .out("firedrill", json!({"checks": [{"criterion": "looks right", "ok": false, "note": "wrong colour"}]}));
+    let (_, e) = h.run();
+    let drill = "? Manual checks: let the agent launch the app (servers, test data, a browser) to check these?";
+    assert_eq!(
+        h.seq(),
+        with_head(
+            &["implement", "test:area", "review:pass", "final", "implement", "test:area", "review:pass", "final", drill, "firedrill"],
+            vec!["implement", "test:area", "review:pass", "final", drill, "firedrill", ACCEPT, "profile:update"]
+        )
+    );
+    assert!(e.st.proof[0].checked.starts_with('❌'), "{:?}", e.st.proof);
+}
+
+#[test]
+fn env_down_detours_through_environment_and_returns() {
+    let h = H::new();
+    let down = json!({"env_down": [{"what": "db", "check": "pg_isready", "start_command": "x"}]});
+    h.out("triage", json!({"workflow": "small"})).out("test:area", down.clone()).out("test:final", down);
+    h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(
+            &["implement", "test:area", "environment", "test:area", "review:pass"],
+            vec!["final", "environment", "final", ACCEPT, "profile:update"]
+        )
+    );
+}
+
+#[test]
+fn a_pin_failure_reruns_pin() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "refactor"})).out("test:pin", json!({"code_failures": ["pinned fails"]}));
+    let (_, e) = h.run();
+    assert_eq!(h.seq(), with_head(&["test:pin", "test:pin"], tail()));
+    assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.starts_with("Pinned tests fail")));
+    assert_eq!(e.st.loops.get("pin→pin"), Some(&1));
+}
+
+#[test]
+fn an_acceptance_rejection_goes_back_to_the_chosen_entry_in_a_new_round() {
+    let h = H::new();
+    h.answer("Acceptance", 0).answer("Where should it go back to?", 2);
+    let (_, e) = h.run();
+    let mut want = with_head(&["design", "? Design: approve?", "implement", "test:area", "review:pass", "final", ACCEPT, "? Where should it go back to?"], vec![]);
+    want.extend(v(&["test:area", "review:pass", "final", ACCEPT, "profile:update"]));
+    assert_eq!(h.seq(), want);
+    assert_eq!(e.st.round, 2);
+    assert_eq!(e.st.build_pass, 0, "the new round starts its passes again");
+    assert!(e.st.decisions.iter().any(|d| d.starts_with("Acceptance round 1 rejected")));
+}
+
+// ------------------------------------------------- 6. limits and on_max
+
+const LIMITED: &str = "description: limits\nsteps:\n  - design:\n      gate: true\n  - implement\n  - test:\n      on_fail: implement\n      max: 1\n      on_max: ON_MAX\n";
+
+fn limited(h: &H, on_max: &str) {
+    h.file("workflows/lim.yaml", &LIMITED.replace("ON_MAX", on_max));
+    h.out("triage", json!({"workflow": "lim"}));
+}
+
+fn fail_tests(h: &H, n: usize) {
+    for _ in 0..n {
+        h.out("test:area", json!({"code_failures": ["still red"]}));
+    }
+}
+
+const LIMIT: &str = "? test → implement: limit reached";
+
+#[test]
+fn ask_allows_more_iterations_then_accepts() {
+    let h = H::new();
+    limited(&h, "ask");
+    fail_tests(&h, 3);
+    h.answer("limit reached", 0).answer("limit reached", 1);
+    let (_, e) = h.run();
+    let loop_ = ["implement", "test:area"];
+    let mut want = with_head(&["design", "? Design: approve?"], vec![]);
+    want.extend(v(&loop_));
+    want.extend(v(&loop_));
+    want.push(LIMIT.into());
+    want.extend(v(&loop_));
+    want.push(LIMIT.into());
+    want.extend(v(&["final", ACCEPT, "profile:update"]));
+    assert_eq!(h.seq(), want);
+    assert_eq!(e.st.loop_allowance.get("test→implement"), Some(&1));
+    assert!(e.st.decisions.iter().any(|d| d.contains("accepted it as is") && d.contains("still red")));
+}
+
+/// Allowing more gives the edge `max` more runs, not one.
+#[test]
+fn allowing_more_gives_the_edge_max_more_runs() {
+    let h = H::new();
+    h.file("workflows/lim2.yaml", &LIMITED.replace("max: 1", "max: 2").replace("ON_MAX", "ask"));
+    h.out("triage", json!({"workflow": "lim2"}));
+    fail_tests(&h, 5);
+    h.answer("limit reached", 0).answer("limit reached", 1);
+    let (_, e) = h.run();
+    let lim = "? test → implement: limit reached";
+    let mut want = with_head(&["design", "? Design: approve?"], vec![]);
+    for _ in 0..3 {
+        want.extend(v(&["implement", "test:area"]));
+    }
+    want.push(lim.into());
+    for _ in 0..2 {
+        want.extend(v(&["implement", "test:area"]));
+    }
+    want.push(lim.into());
+    want.extend(v(&["final", ACCEPT, "profile:update"]));
+    assert_eq!(h.seq(), want);
+    assert_eq!(e.st.loops.get("test→implement"), Some(&4));
+}
+
+#[test]
+fn ask_can_go_back_to_an_earlier_gated_entry() {
+    let h = H::new();
+    limited(&h, "ask");
+    fail_tests(&h, 2);
+    h.answer("limit reached", 2);
+    let (_, e) = h.run();
+    let mut want = with_head(&["design", "? Design: approve?", "implement", "test:area", "implement", "test:area", LIMIT], vec![]);
+    want.extend(v(&["design", "? Design: approve?", "implement", "test:area", "final", ACCEPT, "profile:update"]));
+    assert_eq!(h.seq(), want);
+    assert!(e.st.decisions.iter().any(|d| d == "test→implement limit reached: back to design"));
+}
+
+#[test]
+fn ask_can_pause_and_resume_asks_again() {
+    let h = H::new();
+    limited(&h, "ask");
+    fail_tests(&h, 2);
+    h.answer("limit reached", 3);
+    let mut e = h.engine(h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    assert!(e.st.held.is_some());
+    h.seq();
+    // Resume: the dialog comes first, before anything runs.
+    h.answer("limit reached", 1);
+    let mut e = h.engine(e.st.clone());
+    e.run().unwrap();
+    assert_eq!(h.seq(), v(&[LIMIT, "final", ACCEPT, "profile:update"]));
+}
+
+#[test]
+fn continue_goes_on_and_stop_pauses() {
+    let h = H::new();
+    limited(&h, "continue");
+    fail_tests(&h, 2);
+    let (_, e) = h.run();
+    assert_eq!(h.seq(), with_head(&["design", "? Design: approve?", "implement", "test:area", "implement", "test:area"], vec!["final", ACCEPT, "profile:update"]));
+    assert!(e.st.pending.is_empty());
+
+    let h = H::new();
+    limited(&h, "stop");
+    fail_tests(&h, 2);
+    let mut e = h.engine(h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    assert_eq!(e.st.held.map(|x| (x.from, x.to)), Some((2, 1)));
+    assert!(!h.seq().iter().any(|s| s.contains("limit reached")), "stop doesn't ask");
+    h.answer("limit reached", 1);
+    h.engine(e.st.clone()).run().unwrap();
+    assert_eq!(h.seq()[0], LIMIT, "on resume scarn asks");
+}
+
+#[test]
+fn a_new_round_resets_the_loop_counters() {
+    let h = H::new();
+    limited(&h, "ask");
+    fail_tests(&h, 1);
+    h.answer("Acceptance", 0).answer("Where should it go back to?", 1);
+    // Round 1 passes on the second try; round 2 fails once more: allowed
+    // again, no limit dialog.
+    h.out("test:area", json!({}));
+    h.out("test:area", json!({"code_failures": ["red again"]}));
+    let (_, e) = h.run();
+    assert!(!h.seq().iter().any(|s| s.contains("limit reached")));
+    assert_eq!(e.st.round, 2);
+    assert_eq!(e.st.loops.get("test→implement"), Some(&1));
+}
+
+// ---------------------------------------------------------- 7. gates
+
+#[test]
+fn only_gated_entries_stop() {
+    let h = H::new();
+    h.file("workflows/open.yaml", "description: d\nsteps:\n  - design\n  - implement:\n      gate: true\n  - test\n");
+    h.out("triage", json!({"workflow": "open"}));
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(&["design", "implement", "? implement: approve?", "test:area", "final", ACCEPT, "profile:update"], vec![])
+    );
+    assert_eq!(e.st.design_doc.as_deref(), Some("docs/x.md"), "an ungated design approves on its own");
+}
+
+// -------------------------------------------------- 8. a generic step
+
+const CHECK: &str = "---\ndescription: Checks the docs.\nresult: generic\n---\nCheck the docs for {{request}}.\n";
+
+#[test]
+fn a_generic_step_passes_fails_back_and_asks() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file("workflows/docs.yaml", "description: d\nsteps:\n  - implement\n  - docs_check:\n      on_fail: implement\n");
+    h.out("triage", json!({"workflow": "docs"}))
+        .out("docs_check", json!({"status": "fail", "notes": ["README misses the flag"]}))
+        .out("docs_check", json!({"asks": [{"question": "Which section?", "options": ["Usage"]}]}))
+        .out("docs_check", json!({"status": "maybe"}))
+        .answer("Couldn't read the step's result", 0);
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        v(&[
+            "triage", "? Triage: approve?", "implement", "docs_check", "implement", "docs_check", "docs_check",
+            "? Couldn't read the step's result", "docs_check", ACCEPT, "profile:update"
+        ])
+    );
+    assert!(h.prompt("implement").0.contains("- README misses the flag"), "notes are the target's feedback");
+    assert!(h.prompt("docs_check").0.contains("Check the docs for req."), "the body is rendered");
+    assert!(e.st.decisions.iter().any(|d| d == "Which section? → Usage"));
+}
+
+#[test]
+fn a_failure_sent_to_test_reaches_it_as_feedback() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file("workflows/tback.yaml", "description: d\nsteps:\n  - implement\n  - test\n  - docs_check:\n      on_fail: test\n");
+    h.out("triage", json!({"workflow": "tback"})).out("docs_check", json!({"status": "fail", "notes": ["no test for the flag"]}));
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(&["implement", "test:area", "final", "docs_check", "test:area", "final", "docs_check", ACCEPT, "profile:update"], vec![])
+    );
+    let p = h.prompt("test:area").0;
+    let at = p.find("What to address in this run").expect("the rerun has feedback");
+    assert!(p[at..].contains("- no test for the flag"), "the notes are the test's feedback");
+    assert!(e.st.pending.is_empty());
+}
+
+#[test]
+fn a_failure_sent_to_firedrill_reaches_it_as_feedback() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file("workflows/fback.yaml", "description: d\nsteps:\n  - implement\n  - test\n  - firedrill\n  - docs_check:\n      on_fail: firedrill\n");
+    let manual = json!({"proof": [{"criterion": "looks right", "kind": "manual", "evidence": "open it"}]});
+    h.out("triage", json!({"workflow": "fback"}))
+        .out("test:area", manual)
+        .out("docs_check", json!({"status": "fail", "notes": ["screenshot the empty state too"]}));
+    let (_, e) = h.run();
+    let drill = "? Manual checks: let the agent launch the app (servers, test data, a browser) to check these?";
+    assert_eq!(
+        h.seq(),
+        with_head(&["implement", "test:area", "final", drill, "firedrill", "docs_check", drill, "firedrill", "docs_check", ACCEPT, "profile:update"], vec![])
+    );
+    let p = h.prompt("firedrill").0;
+    let at = p.find("What to address in this run").expect("the rerun has feedback");
+    assert!(p[at..].contains("- screenshot the empty state too"), "the notes are the firedrill's feedback");
+    assert!(e.st.pending.is_empty());
+}
+
+#[test]
+fn a_generic_failure_without_on_fail_asks() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file("workflows/docs.yaml", "description: d\nsteps:\n  - docs_check\n  - implement\n");
+    h.out("triage", json!({"workflow": "docs"}))
+        .out("docs_check", json!({"status": "fail", "notes": ["n1"]}))
+        .out("docs_check", json!({"status": "fail", "notes": ["n2"]}))
+        .answer("docs_check failed", 0)
+        .answer("docs_check failed", 1);
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        v(&["triage", "? Triage: approve?", "docs_check", "? docs_check failed", "docs_check", "? docs_check failed", "implement", ACCEPT, "profile:update"])
+    );
+    assert!(e.st.decisions.iter().any(|d| d.contains("docs_check failed") && d.contains("n2")));
+}
+
+// ---------------------------------------------------- 9. the final check
+
+#[test]
+fn the_final_check_follows_the_later_of_test_and_review_with_their_options() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file(
+        "workflows/rev.yaml",
+        "description: d\nsteps:\n  - implement\n  - review:\n      agent: other\n      on_fail: implement\n  - test:\n      on_fail: review\n  - docs_check\n",
+    );
+    h.out("triage", json!({"workflow": "rev"}));
+    h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(&["implement", "review:pass", "test:area", "final", "docs_check", ACCEPT, "profile:update"], vec![])
+    );
+    assert_eq!(h.prompt("review:final").1, "other");
+    assert_eq!(h.prompt("test:final").1, "fake");
+}
+
+#[test]
+fn both_failing_in_the_final_check_go_to_the_earlier_target() {
+    let h = H::new();
+    h.file("workflows/two.yaml", "description: d\nsteps:\n  - implement\n  - test:\n      on_fail: implement\n  - review:\n      on_fail: test\n");
+    h.out("triage", json!({"workflow": "two"}))
+        .out("test:final", json!({"code_failures": ["f"]}))
+        .out("review:final", json!({"fixes": [{"file": "a", "problem": "b", "fix": "c"}]}));
+    let (_, e) = h.run();
+    assert_eq!(
+        h.seq(),
+        with_head(&["implement", "test:area", "review:pass", "final", "implement", "test:area", "review:pass", "final", ACCEPT, "profile:update"], vec![])
+    );
+    assert_eq!(e.st.loops.get("test→implement"), Some(&1));
+
+    // Only review fails: its own target.
+    let h = H::new();
+    h.file("workflows/two.yaml", "description: d\nsteps:\n  - implement\n  - test:\n      on_fail: implement\n  - review:\n      on_fail: test\n");
+    h.out("triage", json!({"workflow": "two"})).out("review:final", json!({"fixes": [{"file": "a", "problem": "b", "fix": "c"}]}));
+    h.run();
+    assert_eq!(h.seq(), with_head(&["implement", "test:area", "review:pass", "final", "test:area", "review:pass", "final", ACCEPT, "profile:update"], vec![]));
+}
+
+#[test]
+fn no_test_and_no_review_means_no_final_check_and_no_environment() {
+    let h = H::new();
+    h.file("steps/docs_check.md", CHECK);
+    h.file("workflows/docs.yaml", "description: d\nsteps:\n  - implement\n  - docs_check\n  - acceptance\n");
+    h.out("triage", json!({"workflow": "docs"}));
+    h.run();
+    assert_eq!(h.seq(), v(&["triage", "? Triage: approve?", "implement", "docs_check", ACCEPT, "profile:update"]));
+}
+
+// ------------------------------------------------------------ 10. triage
+
+#[test]
+fn triage_lists_the_workflows_that_load_and_saves_the_choice() {
+    let h = H::new();
+    h.file("workflows/docs.yaml", "description: Docs only.\nwhen: Only docs change.\nsteps:\n  - implement\n");
+    h.file("workflows/kaputt.yaml", "description: b\nsteps:\n  - nosuchstep\n");
+    h.out("triage", json!({"workflow": "docs"}));
+    let (_, e) = h.run();
+    let prompt = h.prompt("triage").0;
+    assert!(prompt.contains("- **feature**: New behaviour"), "{prompt}");
+    assert!(prompt.contains("- **docs**: Docs only. When: Only docs change."));
+    assert!(!prompt.contains("kaputt"));
+    assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.contains("kaputt.yaml")));
+    let w = e.st.workflow.as_ref().unwrap();
+    assert_eq!((w.name.as_str(), w.entries.len()), ("docs", 1));
+    // Saved: state.json has it.
+    let saved = State::load(&e.st.dir()).unwrap();
+    assert_eq!(saved.workflow.as_ref().unwrap().name, "docs");
+}
+
+#[test]
+fn an_unknown_workflow_name_makes_the_user_pick_and_change_switches_it() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "nonsense"})).answer("Workflow:", 3);
+    let (_, e) = h.run();
+    assert_eq!(e.st.workflow.as_ref().unwrap().name, "small");
+    assert!(h.seq().contains(&"? Workflow:".to_string()));
+
+    let h = H::new();
+    h.answer("Triage: approve?", 1).answer("Workflow:", 1);
+    let (_, e) = h.run();
+    assert_eq!(e.st.workflow.as_ref().unwrap().name, "bug");
+    assert!(e.st.decisions.contains(&"Workflow set by the user: bug".to_string()));
+}
+
+// ------------------------------------------------- 11. frozen workflows
+
+#[test]
+fn resume_uses_the_frozen_workflow_after_its_file_changed() {
+    let h = H::new();
+    h.file("workflows/mine.yaml", "description: d\nsteps:\n  - implement:\n      gate: true\n  - test\n");
+    h.out("triage", json!({"workflow": "mine"})).answer("implement: approve?", 2);
+    let mut e = h.engine(h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    h.file("workflows/mine.yaml", "description: d\nsteps:\n  - implement\n");
+    h.seq();
+    let st = State::load(&e.st.dir()).unwrap();
+    h.engine(st).run().unwrap();
+    assert_eq!(h.seq(), v(&["implement", "? implement: approve?", "test:area", "final", ACCEPT, "profile:update"]));
+}
+
+// ----------------------------------------- 2. a step body wrapped by common
+
+#[test]
+fn a_repo_step_file_is_rendered_inside_common() {
+    let h = H::new();
+    h.file("steps/review.md", "---\ndescription: Mine.\nresult: review\n---\nMY REVIEW in {{mode}} mode from {{from}}\n");
+    h.out("triage", json!({"workflow": "small"}));
+    h.run();
+    let (p, _) = h.prompt("review:pass");
+    let start = crate::git::head(h.root()).unwrap();
+    assert!(p.starts_with("You are running one step of a software workflow driven by **scarn**"), "{p}");
+    assert!(p.contains(&format!("MY REVIEW in pass mode from {start}")));
+    assert!(p.contains("## How to finish") && p.contains("\"verdict\": \"clean | fix | ask\""));
+}
+
+#[test]
+fn escalation_offers_the_other_workflows() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}))
+        .out("implement", json!({"escalate": "needs a new endpoint"}))
+        .answer("Bigger than its route", 0);
+    let (_, e) = h.run();
+    let seq = h.seq();
+    assert_eq!(&seq[..6], &v(&["triage", "? Triage: approve?", "environment", "implement", "? Bigger than its route", "design"])[..]);
+    assert_eq!(e.st.workflow.as_ref().unwrap().name, "feature");
+}

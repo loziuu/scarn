@@ -1,0 +1,13 @@
+description: New behaviour, or a change that needs decisions (data, API, access, UI).
+when: The request asks for something the code doesn't do yet, or a change with open decisions.
+steps:
+  - design:
+      gate: true
+  - implement
+  - test:
+      on_fail: implement
+  - review:
+      on_fail: implement
+  - firedrill:
+      on_fail: implement
+  - acceptance

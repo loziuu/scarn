@@ -1,3 +1,8 @@
+---
+description: Turn a feature into a design doc with acceptance criteria the user approves.
+result: design
+kb: true
+---
 # Step: design
 
 Turn the feature into a design the user can approve and the later steps can build and prove

@@ -22,7 +22,8 @@ use ratatui::Frame;
 use super::{Frontend, Paused, strip_ansi};
 use crate::config::{DashboardConfig, ToolCalls};
 use crate::results::Ask;
-use crate::state::{Kind, Next, State};
+use crate::state::{Pos, State};
+use crate::workflow::defs;
 
 // ------------------------------------------------------------------ protocol
 
@@ -671,14 +672,14 @@ impl App {
                         Span::from(st.slug.clone()).bold(),
                         Span::from("  Ctrl-W to watch").fg(c(MUTED)),
                     ],
-                    Some(st) => vec![Span::from(format!("last workflow: {} ({:?})", st.slug, st.next)).fg(c(MUTED))],
+                    Some(st) => vec![Span::from(format!("last workflow: {} ({})", st.slug, st.position())).fg(c(MUTED))],
                     None => vec![Span::from(format!("knowledge base {}", if self.kb_auto { "on every message" } else { "on /kb" })).fg(c(MUTED))],
                 },
             ),
             Some(st) => (
                 st.request.clone(),
                 vec![
-                    Span::from(st.kind.map(|k| k.label()).unwrap_or("triage pending")).fg(self.accent),
+                    Span::from(st.workflow.as_ref().map(|w| w.name.clone()).unwrap_or_else(|| "triage pending".into())).fg(self.accent),
                     Span::from(format!("  round {}  pass {}  ", st.round, st.build_pass)),
                     Span::from(st.slug.clone()).fg(c(MUTED)),
                 ],
@@ -934,13 +935,13 @@ impl App {
             Some(st) if self.workflow_active => {
                 lines.push(Line::from(" workflow running".fg(c(WARN)).bold()));
                 lines.push(Line::from(format!(" {}", st.slug)));
-                lines.push(Line::styled(format!(" {:?} · pass {}", st.next, st.build_pass), dim));
+                lines.push(Line::styled(format!(" {} · pass {}", st.position(), st.build_pass), dim));
                 lines.push(Line::styled(" Ctrl-W to watch", dim));
             }
             Some(st) => {
                 lines.push(Line::styled(" last workflow", dim));
                 lines.push(Line::from(format!(" {}", st.slug)));
-                lines.push(Line::styled(format!(" {:?}", st.next), dim));
+                lines.push(Line::styled(format!(" {}", st.position()), dim));
             }
             None => lines.push(Line::styled(" no workflow yet", dim)),
         }
@@ -1227,54 +1228,54 @@ enum Status {
     Pending,
 }
 
-/// The route as rows: (label, status, indent).
+/// The route as rows: (label, status, indent), built from the frozen
+/// workflow. Entries an `on_fail` jumps back over (up to the final check)
+/// are indented under a "build loop" row.
 fn pipeline(st: Option<&State>) -> Vec<(String, Status, usize)> {
-    let next = st.map(|s| s.next).unwrap_or(Next::Profile);
-    let kind = st.and_then(|s| s.kind);
+    let at = st.map(|s| s.at).unwrap_or_default();
     let pass = st.map(|s| s.build_pass).unwrap_or(0);
-    let pos = |n: Next| match n {
-        Next::Profile => 0,
-        Next::Triage => 1,
-        Next::Environment => 2,
-        Next::Design | Next::Diagnose | Next::Pin => 3,
-        Next::Implement => 5,
-        Next::TestArea => 6,
-        Next::ReviewPass => 7,
-        Next::Final => 8,
-        Next::FireDrill => 9,
-        Next::Acceptance => 10,
-        Next::Done => 11,
-    };
-    let cur = pos(next);
+    // (label, position, indent); the build loop row has no position.
+    let mut rows: Vec<(String, Option<Pos>, usize)> = vec![("profile".into(), Some(Pos::Profile), 0), ("triage ✋".into(), Some(Pos::Triage), 0)];
+    if let Some(w) = st.and_then(|s| s.workflow.as_ref()) {
+        if w.needs_environment() {
+            rows.push(("environment".into(), Some(Pos::Environment), 0));
+        }
+        let fin = w.final_after();
+        let span = defs::back_edges(w)
+            .into_iter()
+            .filter(|(from, _)| fin.is_none_or(|f| *from <= f))
+            .fold(None, |acc: Option<(usize, usize)>, (from, to)| Some(acc.map_or((to, from), |(lo, hi)| (lo.min(to), hi.max(from)))));
+        for (i, e) in w.entries.iter().enumerate() {
+            if span.is_some_and(|(lo, _)| lo == i) {
+                rows.push((if pass > 0 { format!("build loop · pass {pass}") } else { "build loop".into() }, None, 0));
+            }
+            let inside = span.is_some_and(|(lo, hi)| (lo..=hi).contains(&i));
+            rows.push((format!("{}{}", e.id, if e.gate { " ✋" } else { "" }), Some(Pos::Entry(i)), inside as usize));
+            if fin == Some(i) {
+                rows.push(("final check".into(), Some(Pos::Final), 0));
+            }
+        }
+    }
+    rows.push(("acceptance ✋".into(), Some(Pos::Acceptance), 0));
+    let cur = rows.iter().position(|r| r.1 == Some(at)).unwrap_or(if at == Pos::Done { rows.len() } else { 0 });
     let status = |i: usize| match i.cmp(&cur) {
         std::cmp::Ordering::Less => Status::Done,
         std::cmp::Ordering::Equal => Status::Active,
         std::cmp::Ordering::Greater => Status::Pending,
     };
-    let first = match kind {
-        Some(Kind::Feature) => Some("design ✋"),
-        Some(Kind::Bug) => Some("diagnose ✋"),
-        Some(Kind::Refactor) => Some("pin tests"),
-        Some(Kind::Small) => None,
-        None => Some("design / diagnose"),
-    };
-    let loop_status = if (5..=7).contains(&cur) { Status::Active } else { status(5) };
-    let mut rows = vec![
-        ("profile".to_string(), status(0), 0),
-        ("triage ✋".to_string(), status(1), 0),
-        ("environment".to_string(), status(2), 0),
-    ];
-    if let Some(f) = first {
-        rows.push((f.to_string(), status(3), 0));
-    }
-    rows.push((if pass > 0 { format!("build loop · pass {pass}") } else { "build loop".into() }, loop_status, 0));
-    rows.push(("implement".into(), status(5), 1));
-    rows.push(("test".into(), status(6), 1));
-    rows.push(("review".into(), status(7), 1));
-    rows.push(("final check".into(), status(8), 0));
-    rows.push(("manual checks".into(), status(9), 0));
-    rows.push(("acceptance ✋".into(), status(10), 0));
-    rows
+    // The loop row covers its indented entries.
+    let loop_rows: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.2 == 1).map(|(i, _)| i).collect();
+    rows.iter()
+        .enumerate()
+        .map(|(i, (label, pos, indent))| {
+            let s = match (pos, loop_rows.first(), loop_rows.last()) {
+                (None, Some(&lo), Some(&hi)) if (lo..=hi).contains(&cur) => Status::Active,
+                (None, Some(&lo), _) => status(lo),
+                _ => status(i),
+            };
+            (label.clone(), s, *indent)
+        })
+        .collect()
 }
 
 fn pane_block(title: &str, focused: bool, accent: Color) -> Block<'static> {
@@ -1391,15 +1392,44 @@ mod tests {
         assert_eq!(tail(&v, 20, 5), &v[..]);
     }
 
+    pub(super) fn shipped(name: &str) -> defs::Workflow {
+        defs::load(&defs::Layers::default(), &crate::config::Config::load(None).unwrap(), name).unwrap()
+    }
+
     #[test]
     fn pipeline_marks_the_build_loop() {
-        let st = State { next: Next::ReviewPass, kind: Some(Kind::Small), build_pass: 2, ..Default::default() };
+        let w = shipped("small");
+        let review = w.index("review").unwrap();
+        let st = State { at: Pos::Entry(review), workflow: Some(w), build_pass: 2, ..Default::default() };
         let rows = pipeline(Some(&st));
         assert!(!rows.iter().any(|r| r.0.contains("design")));
         let lp = rows.iter().find(|r| r.0.starts_with("build loop")).unwrap();
         assert_eq!((lp.0.as_str(), lp.1), ("build loop · pass 2", Status::Active));
         assert_eq!(rows.iter().find(|r| r.0 == "test").unwrap().1, Status::Done);
         assert_eq!(rows.iter().find(|r| r.0 == "review").unwrap().1, Status::Active);
+        // Today's sidebar: the loop is implement, test and review; the final
+        // check and firedrill come after it, not in it.
+        let labels: Vec<(&str, usize)> = rows.iter().map(|r| (r.0.as_str(), r.2)).collect();
+        assert_eq!(
+            labels,
+            vec![("profile", 0), ("triage ✋", 0), ("environment", 0), ("build loop · pass 2", 0), ("implement", 1), ("test", 1), ("review", 1),
+                ("final check", 0), ("firedrill", 0), ("acceptance ✋", 0)]
+        );
+    }
+
+    #[test]
+    fn pipeline_before_triage_and_for_refactor() {
+        let rows: Vec<String> = pipeline(None).into_iter().map(|r| r.0).collect();
+        assert_eq!(rows, vec!["profile", "triage ✋", "acceptance ✋"]);
+        let w = shipped("refactor");
+        let st = State { at: Pos::Entry(0), workflow: Some(w), ..Default::default() };
+        let rows: Vec<(String, Status, usize)> = pipeline(Some(&st));
+        // pin's self-loop doesn't make a build loop of its own.
+        assert_eq!(rows[3], ("pin".to_string(), Status::Active, 0));
+        assert_eq!(rows[4].0, "build loop");
+        let w = shipped("feature");
+        let st = State { at: Pos::Entry(0), workflow: Some(w), ..Default::default() };
+        assert!(pipeline(Some(&st)).iter().any(|r| r.0 == "design ✋" && r.1 == Status::Active));
     }
 
     #[test]
@@ -1425,10 +1455,10 @@ mod render_tests {
         let st = State {
             slug: "archive-items".into(),
             request: "Archived items should leave the default list".into(),
-            kind: Some(Kind::Feature),
+            workflow: Some(super::tests::shipped("feature")),
             round: 1,
             build_pass: 2,
-            next: Next::ReviewPass,
+            at: Pos::Entry(3),
             criteria: vec!["an owner can archive an item".into(), "archived items leave the default list".into()],
             proof: vec![ProofLine {
                 criterion: "an owner can archive an item".into(),

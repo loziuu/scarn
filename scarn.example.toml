@@ -3,12 +3,20 @@
 
 default_agent = "claude"
 
-# Which agent runs which step. Steps: profile, triage, environment, design,
-# diagnose, implement, test, review, firedrill, and chat (who plain `scarn` talks to).
+# Which agent runs which step, by step name: profile, triage, environment, chat (who
+# plain `scarn` talks to), and any step file (shipped: design, diagnose, implement,
+# test, review, firedrill; or your own). A value is an agent name, or a table of
+# options. Options resolve: step frontmatter, then this, then the workflow entry.
 [steps]
 # chat = "claude"
 # review = "codex"       # a reviewer from another vendor doesn't share the author's blind spots
 # test = "copilot"
+
+# The table form: agent, readonly, kb, mode. Review stays read-only whatever is set.
+# [steps.code_review]
+# agent = "claude"
+# readonly = true
+# kb = true
 
 # Override a preset or add any CLI. The prompt goes in via stdin (default),
 # as an argument ("arg": `{prompt}` in args) or as a file ("file": `{prompt_file}`).
@@ -42,11 +50,13 @@ url = "http://127.0.0.1:8080"      # raggamuffin serve
 top_k = 6
 max_chars = 12000                  # retrieved text per prompt
 min_score = 0.0
-steps = ["triage", "design", "diagnose"]
+# Which steps' prompts get the retrieved text. Unset (the default): each step's
+# frontmatter `kb:` decides (design and diagnose have it) and triage is on.
+# steps = ["triage", "design", "diagnose"]
 # filters = { space = "TEAMX" }    # or repo = "acme/payments", source = "confluence"
 
 [limits]
-passes = 3       # build passes per round before scarn stops and asks
+passes = 3       # default `max` of a workflow's on_fail edges: times per round before scarn asks
 rounds = 3       # acceptance rounds before it suggests revisiting the design
 ask_rounds = 4   # times one step may come back with questions
 

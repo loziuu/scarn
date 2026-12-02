@@ -1,0 +1,15 @@
+description: The structure changes, the behaviour must not.
+when: The request reorganizes code (moves, splits, renames, removes duplication) and no behaviour should change.
+steps:
+  - test:
+      id: pin
+      mode: pin
+      on_fail: pin
+  - implement
+  - test:
+      on_fail: implement
+  - review:
+      on_fail: implement
+  - firedrill:
+      on_fail: implement
+  - acceptance

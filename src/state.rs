@@ -1,6 +1,7 @@
 //! The work's state. Only the harness writes it; agents read the rendered
 //! `state.md`. Lives outside the repo, in `~/.scarn/work/<project>/<slug>/`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -9,73 +10,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::home;
 use crate::kb::Hit;
+use crate::workflow::defs::Workflow;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Kind {
-    Feature,
-    Bug,
-    Refactor,
-    Small,
-}
-
-impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Feature, Kind::Bug, Kind::Refactor, Kind::Small];
-
-    pub fn parse(s: &str) -> Option<Kind> {
-        match s.trim().to_lowercase().replace(['-', '_'], " ").as_str() {
-            "feature" => Some(Kind::Feature),
-            "bug" => Some(Kind::Bug),
-            "refactor" => Some(Kind::Refactor),
-            "small" | "small change" => Some(Kind::Small),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Kind::Feature => "feature",
-            Kind::Bug => "bug",
-            Kind::Refactor => "refactor",
-            Kind::Small => "small change",
-        }
-    }
-
-    pub fn route(self) -> &'static str {
-        match self {
-            Kind::Feature => "design → ✋ → build loop → final check → checks → ✋ acceptance",
-            Kind::Bug => "diagnose → ✋ → build loop → final check → checks → ✋ acceptance",
-            Kind::Refactor => "pin tests → build loop → final check → checks → ✋ acceptance",
-            Kind::Small => "build loop → final check → checks → ✋ acceptance",
-        }
-    }
-
-    /// The first step after triage and environment.
-    pub fn first(self) -> Next {
-        match self {
-            Kind::Feature => Next::Design,
-            Kind::Bug => Next::Diagnose,
-            Kind::Refactor => Next::Pin,
-            Kind::Small => Next::Implement,
-        }
-    }
-}
-
+/// Where the work is: a harness step, or an entry of the frozen workflow
+/// (its index, stable because the workflow is frozen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Next {
+#[serde(rename_all = "snake_case")]
+pub enum Pos {
     #[default]
     Profile,
     Triage,
     Environment,
-    Design,
-    Diagnose,
-    Pin,
-    Implement,
-    TestArea,
-    ReviewPass,
+    Entry(usize),
     Final,
-    FireDrill,
     Acceptance,
     Done,
+}
+
+/// An `on_fail` edge whose limit was reached when the user paused (or
+/// `on_max: stop` paused): resume asks what to do before anything runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub from: usize,
+    pub to: usize,
+    /// Where "accept as is and go on" leads.
+    pub accept: Pos,
+}
+
+/// What a `state.json` from before workflows had instead of a cursor.
+/// Read once and migrated (`workflow::defs::migrate`), never written.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Legacy {
+    pub kind: Option<String>,
+    pub next: String,
+    pub after_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,19 +70,25 @@ pub struct State {
     pub project: PathBuf,
     pub created: String,
     pub start: String,
-    pub kind: Option<Kind>,
+    /// The resolved workflow, frozen when triage is approved (or on an
+    /// escalation switch).
+    pub workflow: Option<Workflow>,
     pub design_doc: Option<String>,
     pub profile: Option<PathBuf>,
     pub profile_declined: bool,
     pub round: u32,
     pub build_pass: u32,
-    pub pass_limit_from: u32,
     /// Snapshot the last review covered.
     pub reviewed: Option<String>,
     pub last_review_report: Option<PathBuf>,
-    pub next: Next,
+    pub at: Pos,
     /// Where to go once the environment is up.
-    pub after_env: Option<Next>,
+    pub after_env: Option<Pos>,
+    /// `from→to` entry ids → times that `on_fail` edge was taken this round.
+    pub loops: BTreeMap<String, u32>,
+    /// `from→to` → extra iterations the user allowed this round.
+    pub loop_allowance: BTreeMap<String, u32>,
+    pub held: Option<Held>,
     pub excluded: Vec<String>,
     pub criteria: Vec<String>,
     pub proof: Vec<ProofLine>,
@@ -132,6 +106,8 @@ pub struct State {
     /// The conversation this work was started from, if it came from chat.
     pub chat_context: String,
     pub log: Vec<String>,
+    #[serde(skip)]
+    pub legacy: Option<Legacy>,
 }
 
 pub fn work_root() -> PathBuf {
@@ -166,7 +142,62 @@ impl State {
     pub fn load(dir: &Path) -> Result<State> {
         let p = dir.join("state.json");
         let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+        State::parse(&text).with_context(|| format!("parsing {}", p.display()))
+    }
+
+    /// Work saved before workflows has `kind`/`next`/`after_env`: they're
+    /// kept aside in `legacy` for the migration.
+    pub fn parse(text: &str) -> Result<State> {
+        let mut v: serde_json::Value = serde_json::from_str(text)?;
+        let mut legacy = None;
+        if let Some(o) = v.as_object_mut()
+            && o.contains_key("next")
+            && !o.contains_key("at")
+        {
+            let s = |v: Option<serde_json::Value>| v.and_then(|x| x.as_str().map(str::to_string));
+            legacy = Some(Legacy {
+                kind: s(o.remove("kind")),
+                next: s(o.remove("next")).unwrap_or_else(|| "Profile".into()),
+                after_env: s(o.remove("after_env")),
+            });
+            o.remove("pass_limit_from");
+        }
+        let mut st: State = serde_json::from_value(v)?;
+        st.legacy = legacy;
+        Ok(st)
+    }
+
+    pub fn is_done(&self) -> bool {
+        match &self.legacy {
+            Some(l) => l.next == "Done",
+            None => self.at == Pos::Done,
+        }
+    }
+
+    /// The workflow's name, or what's shown before triage picked one.
+    pub fn workflow_name(&self) -> &str {
+        self.workflow.as_ref().map(|w| w.name.as_str()).unwrap_or("-")
+    }
+
+    /// A position as the user knows it: the entry id or the harness step.
+    pub fn label(&self, p: Pos) -> String {
+        match p {
+            Pos::Entry(i) => self.workflow.as_ref().and_then(|w| w.entries.get(i)).map(|e| e.id.clone()).unwrap_or_else(|| format!("entry {i}")),
+            Pos::Profile => "profile".into(),
+            Pos::Triage => "triage".into(),
+            Pos::Environment => "environment".into(),
+            Pos::Final => "final check".into(),
+            Pos::Acceptance => "acceptance".into(),
+            Pos::Done => "done".into(),
+        }
+    }
+
+    /// Where the work is now.
+    pub fn position(&self) -> String {
+        match &self.legacy {
+            Some(l) => l.next.clone(),
+            None => self.label(self.at),
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -201,13 +232,13 @@ impl State {
         let _ = writeln!(o, "# {}\n", self.request);
         let _ = writeln!(o, "- Project: {}", self.project.display());
         let _ = writeln!(o, "- Start: {}", self.start);
-        let _ = writeln!(o, "- Kind: {}", self.kind.map(|k| k.label()).unwrap_or("-"));
-        let _ = writeln!(o, "- Route: {}", self.kind.map(|k| k.route()).unwrap_or("-"));
+        let _ = writeln!(o, "- Workflow: {}", self.workflow_name());
+        let _ = writeln!(o, "- Route: {}", self.workflow.as_ref().map(|w| w.route()).unwrap_or_else(|| "-".into()));
         let _ = writeln!(o, "- Design doc: {}", none(&self.design_doc));
         let _ = writeln!(o, "- Profile: {}", self.profile.as_ref().map(|p| p.display().to_string()).unwrap_or("-".into()));
         let _ = writeln!(o, "- Round: {}, build pass: {}", self.round, self.build_pass);
         let _ = writeln!(o, "- Reviewed up to: {}", none(&self.reviewed));
-        let _ = writeln!(o, "- Next: {:?}", self.next);
+        let _ = writeln!(o, "- Next: {}", self.position());
         let _ = writeln!(
             o,
             "- Excluded (not this work's): {}",

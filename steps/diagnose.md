@@ -1,3 +1,8 @@
+---
+description: Reproduce a bug as a failing test, find its root cause and propose fixes.
+result: diagnose
+kb: true
+---
 # Step: diagnose the bug
 
 A bug starts with proof that it exists: a test that fails because of the bug. The same test

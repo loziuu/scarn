@@ -18,9 +18,10 @@ use std::sync::{Arc, mpsc};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use config::{Config, StepKind};
+use config::{BUILTIN_STEPS, Config};
 use kb::Knowledge;
-use state::{Next, State};
+use state::{Pos, State};
+use workflow::defs::{self, Layers};
 use ui::{BOLD, DIM, GREEN, RED, RESET};
 
 #[derive(Parser)]
@@ -82,11 +83,17 @@ enum Cmd {
     },
     /// Check git, config, agents and the knowledge base.
     Doctor,
-    /// Print the effective configuration, or a prompt template.
+    /// Print the effective configuration, a prompt template, a step file or a workflow file.
     Config {
-        /// Print this embedded prompt template instead (e.g. review.md).
-        #[arg(long)]
+        /// Print this built-in prompt template instead (e.g. triage.md).
+        #[arg(long, conflicts_with_all = ["step", "workflow"])]
         prompt: Option<String>,
+        /// Print the step file that wins for this name (e.g. review), and where it comes from.
+        #[arg(long, conflicts_with = "workflow")]
+        step: Option<String>,
+        /// Print the workflow file that wins for this name (e.g. bug), and where it comes from.
+        #[arg(long)]
+        workflow: Option<String>,
     },
 }
 
@@ -112,7 +119,7 @@ fn real_main() -> Result<()> {
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
         Cmd::Kb { query, top_k } => kb_search(&cwd, &query.join(" "), top_k),
         Cmd::Doctor => doctor(&cwd),
-        Cmd::Config { prompt } => show_config(&cwd, prompt),
+        Cmd::Config { prompt, step, workflow } => show_config(&cwd, prompt, step, workflow),
     }
 }
 
@@ -160,7 +167,7 @@ fn resume(cwd: &Path, slug: Option<String>) -> Result<Option<(workflow::Outcome,
 fn prepare_new(cwd: &Path, request: String, chat_context: String) -> Result<Option<(Config, State)>> {
     let root = git::root(cwd)?;
     let cfg = Config::load(Some(&root))?;
-    for s in State::list(&root).iter().filter(|s| s.next != Next::Done) {
+    for s in State::list(&root).iter().filter(|s| !s.is_done()) {
         if s.request.eq_ignore_ascii_case(&request) {
             bail!("this request is already open as `{}`: scarn resume {}", s.slug, s.slug);
         }
@@ -200,7 +207,7 @@ fn prepare_new(cwd: &Path, request: String, chat_context: String) -> Result<Opti
         start,
         round: 1,
         excluded,
-        next: Next::Profile,
+        at: Pos::Profile,
         chat_context,
         ..Default::default()
     };
@@ -214,18 +221,23 @@ fn prepare_new(cwd: &Path, request: String, chat_context: String) -> Result<Opti
 fn prepare_resume(cwd: &Path, slug: Option<String>) -> Result<Option<(Config, State)>> {
     let root = git::root(cwd)?;
     let cfg = Config::load(Some(&root))?;
-    let open: Vec<State> = State::list(&root).into_iter().filter(|s| s.next != Next::Done).collect();
+    let open: Vec<State> = State::list(&root).into_iter().filter(|s| !s.is_done()).collect();
     let mut st = match slug {
         Some(s) => State::load(&state::slug_dir(&root, &s)).with_context(|| format!("no work named `{s}` here"))?,
         None if open.is_empty() => bail!("nothing unfinished in {}", root.display()),
         None => {
-            let labels: Vec<String> = open.iter().map(|s| format!("{} ({:?}, round {})", s.slug, s.next, s.round)).collect();
+            let labels: Vec<String> = open.iter().map(|s| format!("{} ({}, {}, round {})", s.slug, s.workflow_name(), s.position(), s.round)).collect();
             let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
             open.into_iter().nth(ui::choose("Resume which?", &refs)?).unwrap()
         }
     };
-    if st.next == Next::Done {
+    if st.is_done() {
         bail!("`{}` is finished. Start a new request instead.", st.slug);
+    }
+    // Work saved before workflows existed (D11).
+    if st.legacy.is_some() {
+        defs::migrate(&mut st, &Layers::new(Some(&root)), &cfg)?;
+        ui::info(&format!("`{}` was saved by an older scarn: it continues in workflow `{}` at {}", st.slug, st.workflow_name(), st.position()));
     }
     if !git::is_ancestor(&root, &st.start) {
         ui::warn(&format!("Start commit {} is no longer an ancestor of HEAD (rebased?).", &st.start[..10]));
@@ -236,7 +248,7 @@ fn prepare_resume(cwd: &Path, slug: Option<String>) -> Result<Option<(Config, St
         st.start = git::git(&root, &["rev-parse", &c])?;
         st.reviewed = None;
     }
-    ui::step(&format!("resuming {} at {:?} (round {}, pass {})", st.slug, st.next, st.round, st.build_pass));
+    ui::step(&format!("resuming {} at {} (round {}, pass {})", st.slug, st.position(), st.round, st.build_pass));
     if let Some(l) = st.log.last() {
         ui::info(&format!("last: {l}"));
     }
@@ -303,10 +315,10 @@ fn list(cwd: &Path) -> Result<()> {
     }
     for s in all {
         println!(
-            "{BOLD}{}{RESET}  {}  next: {:?}  round {} pass {}\n  {DIM}{}{RESET}",
+            "{BOLD}{}{RESET}  {}  next: {}  round {} pass {}\n  {DIM}{}{RESET}",
             s.slug,
-            s.kind.map(|k| k.label()).unwrap_or("-"),
-            s.next,
+            s.workflow_name(),
+            s.position(),
             s.round,
             s.build_pass,
             s.log.last().map(String::as_str).unwrap_or("")
@@ -356,12 +368,40 @@ fn doctor(cwd: &std::path::Path) -> Result<()> {
         let p = cfg.profile_path(r);
         println!("profile      {} {}", p.display(), ok(p.exists()));
     }
+    let layers = Layers::new(root.as_ref().ok().map(|p| p.as_path()));
     println!("\nsteps");
-    for s in StepKind::ALL {
-        match cfg.agent_for(s) {
-            Ok((name, a)) => println!("  {:<12} {:<10} {} {}", s.name(), name, a.command, ok(agent::available(a))),
-            Err(e) => println!("  {:<12} {RED}{e}{RESET}", s.name()),
+    let (workflows, _) = defs::load_all(&layers, &cfg);
+    let mut shown: Vec<(String, Option<String>)> = BUILTIN_STEPS.iter().map(|s| (s.to_string(), None)).collect();
+    for w in &workflows {
+        for e in &w.entries {
+            if !shown.iter().any(|(n, _)| *n == e.id) {
+                shown.push((e.id.clone(), Some(e.agent.clone().unwrap_or_default())));
+            }
         }
+    }
+    for (step, entry_agent) in &shown {
+        let found = match entry_agent {
+            None => cfg.agent_for(step),
+            Some(a) => cfg.agent_named((!a.is_empty()).then_some(a.as_str())),
+        };
+        match found {
+            Ok((name, a)) => println!("  {:<12} {:<10} {} {}", step, name, a.command, ok(agent::available(a))),
+            Err(e) => println!("  {:<12} {RED}{e:#}{RESET}", step),
+        }
+    }
+    println!("\nworkflows");
+    for (name, source) in layers.workflows() {
+        match workflows.iter().find(|w| w.name == name) {
+            Some(w) => println!("  {:<12} {}\n  {:<12} {DIM}{source}{RESET}", name, w.route(), ""),
+            None => println!("  {:<12} {RED}doesn't load{RESET} {DIM}{source}{RESET}", name),
+        }
+    }
+    let problems = defs::check(&cfg, &layers);
+    if problems.is_empty() {
+        println!("  steps and workflows {}", ok(true));
+    }
+    for p in &problems {
+        println!("  {RED}problem{RESET} {p}");
     }
     print!("\nknowledge base  ");
     if !cfg.kb.enabled {
@@ -369,22 +409,62 @@ fn doctor(cwd: &std::path::Path) -> Result<()> {
     } else {
         let kb = kb::Raggamuffin::new(&cfg.kb);
         match kb.health() {
-            Ok(()) => println!("{} {}, injected into: {}", kb.describe(), ok(true),
-                cfg.kb.steps.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")),
+            Ok(()) => println!("{} {}, injected into: {}", kb.describe(), ok(true), match &cfg.kb.steps {
+                Some(l) => l.join(", "),
+                None => "triage, and the steps whose frontmatter or entry sets `kb: true`".into(),
+            }),
             Err(e) => println!("{RED}{e:#}{RESET}\n  start it: raggamuffin serve (needs Qdrant)"),
         }
     }
     Ok(())
 }
 
-fn show_config(cwd: &std::path::Path, prompt: Option<String>) -> Result<()> {
+fn show_config(cwd: &std::path::Path, prompt: Option<String>, step: Option<String>, workflow: Option<String>) -> Result<()> {
     if let Some(p) = prompt {
         let t = prompt::embedded(&p).with_context(|| format!("no template {p}; there are: {}", prompt::names().collect::<Vec<_>>().join(", ")))?;
         print!("{t}");
         return Ok(());
     }
     let root = git::root(cwd).ok();
+    if step.is_some() || workflow.is_some() {
+        let (text, source) = lookup(&Layers::new(root.as_deref()), step.as_deref(), workflow.as_deref())?;
+        // The source on stderr, so stdout can be redirected into a copy.
+        eprintln!("{DIM}# {source}{RESET}");
+        print!("{text}");
+        return Ok(());
+    }
     let cfg = Config::load(root.as_deref())?;
     print!("{}", toml::to_string_pretty(&cfg)?);
     Ok(())
+}
+
+/// The step or workflow file `scarn config --step/--workflow` prints.
+fn lookup(layers: &Layers, step: Option<&str>, workflow: Option<&str>) -> Result<(String, defs::Source)> {
+    match (step, workflow) {
+        (Some(s), _) => layers.find_step(s)?.with_context(|| format!("no step `{s}`")),
+        (None, Some(w)) => layers.find_workflow(w)?.with_context(|| format!("no workflow `{w}`")),
+        (None, None) => bail!("name a step or a workflow"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_lookup_prints_the_winning_file_and_its_source() {
+        let repo = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        let layers = Layers { repo: Some(repo.path().to_path_buf()), global: Some(global.path().to_path_buf()) };
+        let (text, source) = lookup(&layers, Some("review"), None).unwrap();
+        assert!(text.contains("result: review"));
+        assert_eq!(source.to_string(), "shipped with scarn (steps/review.md)");
+        std::fs::create_dir_all(global.path().join("workflows")).unwrap();
+        let mine = global.path().join("workflows/bug.yaml");
+        std::fs::write(&mine, "description: mine\nsteps: [implement]\n").unwrap();
+        let (text, source) = lookup(&layers, None, Some("bug")).unwrap();
+        assert_eq!((text.as_str(), source), ("description: mine\nsteps: [implement]\n", defs::Source::File(mine)));
+        assert!(lookup(&layers, Some("nope"), None).unwrap_err().to_string().contains("no step `nope`"));
+        assert!(lookup(&layers, None, Some("nope")).is_err());
+    }
 }

@@ -1,3 +1,8 @@
+---
+description: Review the changes for correctness, the project's conventions and proof.
+result: review
+readonly: true
+---
 # Step: review, {{mode}} mode (round {{round}}, build pass {{pass}})
 
 Review the changes and decide: clean, or back to implement with a list of what to fix. You

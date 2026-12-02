@@ -1,5 +1,7 @@
-//! Step prompts: embedded defaults, overridable per file from
-//! `~/.config/scarn/prompts/`.
+//! The harness's own prompts (common, profile, triage, environment, chat,
+//! compact): embedded defaults, overridable per file from
+//! `~/.config/scarn/prompts/`. Workflow steps are step files instead
+//! (`workflow::defs`).
 
 use std::collections::HashMap;
 
@@ -12,12 +14,6 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("profile.md", include_str!("../prompts/profile.md")),
     ("triage.md", include_str!("../prompts/triage.md")),
     ("environment.md", include_str!("../prompts/environment.md")),
-    ("design.md", include_str!("../prompts/design.md")),
-    ("diagnose.md", include_str!("../prompts/diagnose.md")),
-    ("implement.md", include_str!("../prompts/implement.md")),
-    ("test.md", include_str!("../prompts/test.md")),
-    ("review.md", include_str!("../prompts/review.md")),
-    ("firedrill.md", include_str!("../prompts/firedrill.md")),
     ("chat.md", include_str!("../prompts/chat.md")),
     ("compact.md", include_str!("../prompts/compact.md")),
 ];

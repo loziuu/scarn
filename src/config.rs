@@ -8,61 +8,45 @@
 //! take their defaults).
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StepKind {
-    Profile,
-    Triage,
-    Environment,
-    Design,
-    Diagnose,
-    Implement,
-    Test,
-    Review,
-    Firedrill,
-    /// Not a workflow step: the agent you chat with.
-    Chat,
+/// The steps the harness runs itself (not step files), plus the chat.
+/// `[steps]` can set their agent like any other step's.
+pub const BUILTIN_STEPS: [&str; 4] = ["profile", "triage", "environment", "chat"];
+
+/// One `[steps]` value: an agent name (`review = "codex"`) or a table of
+/// per-use options (`[steps.code_review]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StepSetting {
+    Agent(String),
+    Table(StepOptions),
 }
 
-impl StepKind {
-    pub const ALL: [StepKind; 10] = [
-        StepKind::Profile,
-        StepKind::Triage,
-        StepKind::Environment,
-        StepKind::Design,
-        StepKind::Diagnose,
-        StepKind::Implement,
-        StepKind::Test,
-        StepKind::Review,
-        StepKind::Firedrill,
-        StepKind::Chat,
-    ];
+/// Options a step can get from its frontmatter, `[steps]` or a workflow
+/// entry. Unset means "the layer before decides".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StepOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readonly: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kb: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
 
-    pub fn name(self) -> &'static str {
+impl StepSetting {
+    pub fn options(&self) -> StepOptions {
         match self {
-            StepKind::Profile => "profile",
-            StepKind::Triage => "triage",
-            StepKind::Environment => "environment",
-            StepKind::Design => "design",
-            StepKind::Diagnose => "diagnose",
-            StepKind::Implement => "implement",
-            StepKind::Test => "test",
-            StepKind::Review => "review",
-            StepKind::Firedrill => "firedrill",
-            StepKind::Chat => "chat",
+            StepSetting::Agent(a) => StepOptions { agent: Some(a.clone()), ..Default::default() },
+            StepSetting::Table(t) => t.clone(),
         }
-    }
-}
-
-impl fmt::Display for StepKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
     }
 }
 
@@ -140,9 +124,11 @@ pub struct KbConfig {
     pub max_chars: usize,
     /// Exact-match filters passed to /search (`space`, `repo`, `source`, `language`).
     pub filters: BTreeMap<String, String>,
-    /// Steps whose prompts get the retrieved text. Every step sees the
-    /// source list in the state file.
-    pub steps: Vec<StepKind>,
+    /// Steps whose prompts get the retrieved text. Unset: each step's
+    /// frontmatter decides (triage is on). Every step sees the source list
+    /// in the state file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
     /// Drop hits scoring below this.
     pub min_score: f32,
 }
@@ -155,7 +141,7 @@ impl Default for KbConfig {
             top_k: 6,
             max_chars: 12_000,
             filters: BTreeMap::new(),
-            steps: vec![StepKind::Triage, StepKind::Design, StepKind::Diagnose],
+            steps: None,
             min_score: 0.0,
         }
     }
@@ -164,7 +150,8 @@ impl Default for KbConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
-    /// Build passes per round before scarn stops and asks.
+    /// Default `max` of an `on_fail` edge: times it is taken per round
+    /// before `on_max` applies.
     pub passes: u32,
     /// Acceptance rounds before scarn suggests going back to the design.
     pub rounds: u32,
@@ -321,7 +308,7 @@ fn deep_merge(base: &mut toml::Value, over: toml::Value) {
 #[serde(default, deny_unknown_fields)]
 struct FileConfig {
     default_agent: Option<String>,
-    steps: BTreeMap<StepKind, String>,
+    steps: BTreeMap<String, StepSetting>,
     agents: BTreeMap<String, AgentConfig>,
     kb: Option<KbConfig>,
     limits: Option<Limits>,
@@ -333,7 +320,7 @@ struct FileConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct Config {
     pub default_agent: String,
-    pub steps: BTreeMap<StepKind, String>,
+    pub steps: BTreeMap<String, StepSetting>,
     pub agents: BTreeMap<String, AgentConfig>,
     pub kb: KbConfig,
     pub limits: Limits,
@@ -404,14 +391,24 @@ fn presets() -> BTreeMap<String, AgentConfig> {
 }
 
 pub fn config_dir() -> PathBuf {
+    #[cfg(not(test))]
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(x).join("scarn");
     }
     home().join(".config/scarn")
 }
 
+#[cfg(not(test))]
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Tests never read or write the user's real config and work: one empty
+/// home for the whole test run (setting HOME would race between threads).
+#[cfg(test)]
+pub fn home() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| tempfile::Builder::new().prefix("scarn-home-").tempdir().expect("temp home").keep()).clone()
 }
 
 impl Config {
@@ -461,11 +458,39 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn agent_for(&self, step: StepKind) -> Result<(&str, &AgentConfig)> {
-        let name = self.steps.get(&step).unwrap_or(&self.default_agent);
-        match self.agents.get(name) {
-            Some(a) => Ok((name.as_str(), a)),
-            None => bail!("step `{step}` uses agent `{name}`, which isn't configured"),
+    /// `[steps] <step>` for this step, empty if it isn't set.
+    pub fn step_options(&self, step: &str) -> StepOptions {
+        self.steps.get(step).map(StepSetting::options).unwrap_or_default()
+    }
+
+    /// The agent `[steps]` gives a step, else `default_agent`.
+    pub fn agent_for(&self, step: &str) -> Result<(&str, &AgentConfig)> {
+        let name = match self.steps.get(step) {
+            Some(StepSetting::Agent(a)) => Some(a.as_str()),
+            Some(StepSetting::Table(t)) => t.agent.as_deref(),
+            None => None,
+        };
+        self.agent_named(name).with_context(|| format!("step `{step}`"))
+    }
+
+    /// An agent by name (`None`: `default_agent`).
+    pub fn agent_named(&self, name: Option<&str>) -> Result<(&str, &AgentConfig)> {
+        let name = name.unwrap_or(&self.default_agent);
+        match self.agents.get_key_value(name) {
+            Some((k, a)) => Ok((k.as_str(), a)),
+            None => bail!("agent `{name}` isn't configured (have: {})", self.agents.keys().cloned().collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    /// Whether a built-in step (profile, triage, environment) gets the
+    /// retrieved text: `[steps]`, then `[kb] steps`, else only triage.
+    pub fn builtin_kb(&self, step: &str) -> bool {
+        if let Some(kb) = self.step_options(step).kb {
+            return kb;
+        }
+        match &self.kb.steps {
+            Some(list) => list.iter().any(|s| s == step),
+            None => step == "triage",
         }
     }
 
@@ -508,5 +533,35 @@ mod tests {
         assert!(ui.validate().is_err());
         let typo: Result<UiConfig, _> = toml::from_str("[dashboard]\nacent = \"red\"");
         assert!(typo.is_err());
+    }
+
+    #[test]
+    fn steps_take_an_agent_name_or_a_table() {
+        let fc: FileConfig = toml::from_str(
+            "[steps]\nreview = \"codex\"\n[steps.code_review]\nagent = \"claude\"\nreadonly = true\nkb = true\n[kb]\nsteps = [\"design\"]",
+        )
+        .unwrap();
+        assert_eq!(fc.steps["review"], StepSetting::Agent("codex".into()));
+        assert_eq!(
+            fc.steps["code_review"],
+            StepSetting::Table(StepOptions { agent: Some("claude".into()), readonly: Some(true), kb: Some(true), mode: None })
+        );
+        assert_eq!(fc.kb.unwrap().steps, Some(vec!["design".to_string()]));
+        assert!(toml::from_str::<FileConfig>("[steps.x]\nagnet = \"claude\"").is_err(), "a mistyped key is refused");
+
+        let mut cfg = Config::load(None).unwrap();
+        assert_eq!(cfg.kb.steps, None);
+        assert!(cfg.builtin_kb("triage") && !cfg.builtin_kb("environment"));
+        cfg.steps = fc.steps;
+        assert_eq!(cfg.agent_for("review").unwrap().0, "codex");
+        assert_eq!(cfg.agent_for("code_review").unwrap().0, "claude");
+        assert_eq!(cfg.agent_for("profile").unwrap().0, "claude");
+        cfg.steps.insert("chat".into(), StepSetting::Agent("ghost".into()));
+        assert!(format!("{:#}", cfg.agent_for("chat").unwrap_err()).contains("agent `ghost` isn't configured"));
+        cfg.kb.steps = Some(vec![]);
+        assert!(!cfg.builtin_kb("triage"));
+        // `scarn config` prints both forms.
+        let printed = toml::to_string_pretty(&cfg).unwrap();
+        assert!(printed.contains("review = \"codex\"") && printed.contains("[steps.code_review]"), "{printed}");
     }
 }

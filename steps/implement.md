@@ -1,3 +1,7 @@
+---
+description: Build what was approved, or fix exactly what the last step sent back.
+result: implement
+---
 # Step: implement (round {{round}}, build pass {{pass}})
 
 Build what was approved, nothing more. Kind: **{{kind}}**.
