@@ -1,0 +1,739 @@
+//! Chat with the agent of your choice. Runs on its own thread: the main
+//! thread runs workflows (`/run`), and the chat carries on next to them,
+//! read-only, so you can ask about the work while it happens.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::agent::{self, Invocation};
+use crate::config::{AgentConfig, Config, StepKind};
+use crate::kb::{self, Hit, Knowledge, Raggamuffin};
+use crate::prompt;
+use crate::state::project_dir;
+use crate::ui;
+
+/// What the chat asks the main thread to do.
+pub enum Command {
+    /// Start a workflow: the request, and the conversation as context.
+    Run { request: String, context: String },
+    Resume(Option<String>),
+    Quit,
+}
+
+/// The workflow running now, if any: the chat reads its state.
+#[derive(Clone)]
+pub struct ActiveWork {
+    pub slug: String,
+    pub state_md: PathBuf,
+    pub dir: PathBuf,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    pub work: Mutex<Option<ActiveWork>>,
+}
+
+impl Shared {
+    fn active(&self) -> Option<ActiveWork> {
+        self.work.lock().unwrap().clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Turn {
+    /// user | assistant
+    pub role: String,
+    pub who: String,
+    pub text: String,
+    pub at: String,
+}
+
+pub struct ChatSession {
+    root: PathBuf,
+    cfg: Config,
+    agent: String,
+    /// The agent's own session, when it can resume one; per agent, so
+    /// switching back and forth keeps each one's memory.
+    sessions: HashMap<String, String>,
+    /// How many turns each agent's native session has already seen.
+    seen: HashMap<String, usize>,
+    turns: Vec<Turn>,
+    kb: Option<Raggamuffin>,
+    kb_auto: bool,
+    attached: Vec<Hit>,
+    dir: PathBuf,
+    n: usize,
+    cost: f64,
+}
+
+/// Most characters of conversation replayed to an agent that can't resume.
+const MAX_HISTORY: usize = 40_000;
+/// Most characters of conversation handed to a workflow.
+const MAX_CONTEXT: usize = 8_000;
+/// Most characters of conversation `/compact` hands the agent.
+const MAX_COMPACT: usize = 400_000;
+
+const HELP: &str = "\
+Commands
+  /run <request>     start the workflow on it, with this conversation as context
+  /resume [slug]     continue unfinished work (asks which, without a slug)
+  /agent [name]      show the agents, or switch (the new one hears what it missed)
+  /kb <query>        attach knowledge-base sources to your next message
+  /kb on | off       search the knowledge base with every message (off by default)
+  /compact [focus]   have the agent summarize the conversation; the summary replaces
+                     it (and the agents' sessions). `focus` says what to keep most
+  /clear             clear the window and forget the conversation (also /new);
+                     Claude's memory is per conversation, so it starts empty too
+  /help              this help
+  /quit              leave: save the conversation, discard it, or stay (also /exit)
+
+Agent
+  Talks to `--agent`, else `[steps] chat`, else `default_agent` from the config.
+  Agents with a `resume` setting (Claude) keep their own session: each turn sends
+  only the new message. Others get the conversation replayed, up to ~40k characters.
+
+Workflow
+  /run hands the last ~8k characters of this chat to the workflow: it lands in the
+  work's state.md (\"From the chat that started this\"), and the steps treat what you
+  agreed here as your decisions. /run needs a git repo; chatting doesn't.
+  While a workflow runs, the chat agent is read-only and knows which work is running
+  and where its state.md is, so you can ask about it without it touching the tree.
+
+Saved
+  Every conversation is kept in ~/.scarn/work/<project>/chats/<time>/ (prompts,
+  answers, transcript.json and the agent's memory), unless you discard it when
+  leaving. An empty one leaves nothing behind.";
+
+const KEYS_DASHBOARD: &str = "\
+Keys (dashboard)
+  Enter              send            Alt-Enter   new line
+  ↑↓ PgUp PgDn End   scroll the chat
+  Ctrl-W             switch between the chat and the workflow
+  c                  in the workflow view: open the chat pane under the agent output
+  Esc                close the chat pane
+  Ctrl-C             leave like /quit; while an agent answers or a workflow runs, it
+                     asks to stop them at once instead (the conversation is saved)
+  A workflow question switches to the workflow; keys typed in the first moment after
+  a dialog opens are ignored, so chat text can't answer it.";
+
+const KEYS_SIMPLE: &str = "\
+Keys (simple)
+  Enter              send
+  \\ at line end      continue the message on the next line
+  Ctrl-D             leave and save the conversation (Ctrl-C too)
+  There's one input here, so the chat waits while a workflow runs. For chatting
+  alongside one, use the dashboard (--ui dashboard).";
+
+fn help() -> String {
+    format!("{HELP}\n\n{}", if ui::side_chat() { KEYS_DASHBOARD } else { KEYS_SIMPLE })
+}
+
+impl ChatSession {
+    pub fn new(root: PathBuf, cfg: Config, agent: Option<String>) -> Result<ChatSession> {
+        let agent = match agent {
+            Some(a) => a,
+            None => cfg.agent_for(StepKind::Chat)?.0.to_string(),
+        };
+        if !cfg.agents.contains_key(&agent) {
+            bail!("no agent `{agent}` configured (have: {})", cfg.agents.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+        let kb = cfg.kb.enabled.then(|| Raggamuffin::new(&cfg.kb));
+        let dir = new_chat_dir(&root)?;
+        Ok(ChatSession {
+            root,
+            cfg,
+            agent,
+            sessions: HashMap::new(),
+            seen: HashMap::new(),
+            turns: vec![],
+            kb,
+            kb_auto: false,
+            attached: vec![],
+            dir,
+            n: 0,
+            cost: 0.0,
+        })
+    }
+
+    /// Forgets the conversation; the old one stays on disk, the next one
+    /// gets a directory of its own.
+    fn clear(&mut self) {
+        self.turns.clear();
+        self.sessions.clear();
+        self.seen.clear();
+        self.attached.clear();
+        if let Ok(dir) = new_chat_dir(&self.root) {
+            self.dir = dir;
+            self.n = 0;
+        }
+    }
+
+    /// Asks whether to keep the conversation. Returns true to stay.
+    fn leave(&mut self) -> bool {
+        if self.turns.is_empty() {
+            self.discard();
+            return false;
+        }
+        let body = format!(
+            "Save keeps the conversation (transcript, agent outputs, agent memory) in\n{}\n\n\
+             Discard deletes that folder. Workflows started from this chat keep their own state.",
+            self.dir.display()
+        );
+        // A closed terminal or a second Ctrl-C keeps what there is.
+        match ui::choose_in("Leave the chat?", &body, &["Save and leave", "Discard and leave", "Stay"]) {
+            Ok(2) => {
+                self.system("Still here.");
+                true
+            }
+            Ok(1) => {
+                self.discard();
+                false
+            }
+            _ => {
+                self.save();
+                false
+            }
+        }
+    }
+
+    /// Deletes this conversation's folder, and only that.
+    fn discard(&mut self) {
+        let chats = project_dir(&self.root).join("chats");
+        if self.dir.parent() == Some(chats.as_path()) && self.dir.starts_with(crate::state::work_root()) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+        self.turns.clear();
+    }
+
+    /// The agent's `chat_args` for this conversation.
+    fn chat_args(&self, cfg: &AgentConfig) -> Vec<String> {
+        let dir = self.dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        cfg.chat_args.iter().map(|a| a.replace("{chat_dir}", &dir)).collect()
+    }
+
+    fn compact_prompt(&self, focus: &str) -> Result<String> {
+        let mut parts = vec![];
+        let mut used = 0;
+        for t in self.turns.iter().rev() {
+            let entry = format!("**{}:** {}\n\n", speaker(t), t.text.trim());
+            if used + entry.len() > MAX_COMPACT {
+                parts.push("(earlier messages left out)\n\n".to_string());
+                break;
+            }
+            used += entry.len();
+            parts.push(entry);
+        }
+        let conversation: String = parts.into_iter().rev().collect();
+        let focus = if focus.is_empty() { String::new() } else { format!("- The user asks you to keep especially: {focus}") };
+        let vars: HashMap<String, String> = [("git_root", self.root.display().to_string()), ("focus", focus), ("conversation", conversation)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        Ok(prompt::render(&prompt::template("compact.md")?, &vars))
+    }
+
+    /// Replaces the conversation with the agent's summary of it.
+    fn compact(&mut self, focus: &str) {
+        if self.turns.is_empty() {
+            return self.system("Nothing to compact yet.");
+        }
+        let Some(cfg) = self.cfg.agents.get(&self.agent).cloned() else { return };
+        let text = match self.compact_prompt(focus) {
+            Ok(t) => t,
+            Err(e) => return self.system(&format!("{e:#}")),
+        };
+        self.system(&format!("Asking {} to compact {} messages…", self.agent, self.turns.len()));
+        self.n += 1;
+        let label = format!("chat-{}-compact", self.n);
+        let result = agent::run_full(&Invocation {
+            agent_name: &self.agent,
+            agent: &cfg,
+            prompt: &text,
+            prompt_file: &self.dir.join(format!("{label}.prompt.md")),
+            out_file: &self.dir.join(format!("{label}.md")),
+            cwd: &self.root,
+            // Summarizing needs no tools.
+            readonly: true,
+            label: &label,
+            extra_args: &self.chat_args(&cfg),
+        });
+        match result {
+            Ok(out) if !out.report.trim().is_empty() => {
+                self.cost += out.cost.unwrap_or(0.0);
+                let before = self.turns.len();
+                let _ = std::fs::write(self.dir.join(format!("transcript-before-compact-{}.json", self.n)), serde_json::to_string_pretty(&self.turns).unwrap_or_default());
+                let now = chrono::Local::now().format("%H:%M").to_string();
+                self.turns = vec![Turn { role: "summary".into(), who: self.agent.clone(), text: out.report.trim().to_string(), at: now }];
+                // Every agent starts over from the summary.
+                self.sessions.clear();
+                self.seen.clear();
+                ui::chat_clear();
+                ui::chat_message("assistant", "summary", out.report.trim());
+                self.system(&format!("Compacted {before} messages into this summary; the next message starts from it."));
+                self.save();
+            }
+            Ok(_) => self.system(&format!("{} returned an empty summary; the conversation is unchanged.", self.agent)),
+            Err(e) => self.system(&format!("Compacting failed, the conversation is unchanged: {e:#}")),
+        }
+    }
+
+    fn info(&self) {
+        ui::chat_info(&self.agent, self.kb_auto, self.attached.len(), self.cost);
+    }
+
+    fn system(&self, text: &str) {
+        ui::chat_message("system", "scarn", text);
+    }
+
+    /// The conversation for a workflow's state file, newest last.
+    fn context(&self) -> String {
+        let mut out: Vec<String> = vec![];
+        let mut used = 0;
+        for t in self.turns.iter().rev() {
+            let who = match t.role.as_str() {
+                "user" => "user",
+                "summary" => "summary of the earlier conversation",
+                _ => t.who.as_str(),
+            };
+            let entry = format!("**{who}**: {}", t.text.trim());
+            // + the blank line that joins it to the next.
+            if used + entry.len() + 2 > MAX_CONTEXT {
+                break;
+            }
+            used += entry.len() + 2;
+            out.push(entry);
+        }
+        out.reverse();
+        out.join("\n\n")
+    }
+
+    fn save(&self) {
+        let _ = std::fs::write(self.dir.join("transcript.json"), serde_json::to_string_pretty(&self.turns).unwrap_or_default());
+    }
+
+    // -------------------------------------------------------------- commands
+
+    /// Returns false to leave the chat.
+    fn command(&mut self, line: &str, shared: &Shared, cmds: &Sender<Command>, done: &Receiver<String>) -> bool {
+        let (cmd, arg) = line.split_once(' ').map(|(c, a)| (c, a.trim())).unwrap_or((line, ""));
+        match cmd {
+            "help" | "h" | "?" => self.system(&help()),
+            "quit" | "exit" | "q" => return self.leave(),
+            "clear" | "new" => {
+                self.clear();
+                ui::chat_clear();
+                let memory = if self.cfg.agents.values().any(|a| !a.chat_args.is_empty()) { ", with an empty agent memory" } else { "" };
+                self.system(&format!("Cleared: the next message starts a new conversation{memory}."));
+            }
+            "compact" => self.compact(arg),
+            "agent" => self.switch_agent(arg),
+            "kb" => self.kb_command(arg),
+            "run" | "resume" => {
+                if let Some(w) = shared.active() {
+                    self.system(&format!("A workflow is running already ({}). Ask about it here; start another when it's done.", w.slug));
+                    return true;
+                }
+                let c = if cmd == "run" {
+                    if arg.is_empty() {
+                        self.system("What should the workflow do? `/run <request>`, e.g. `/run add cursor pagination to /items`.");
+                        return true;
+                    }
+                    Command::Run { request: arg.to_string(), context: self.context() }
+                } else {
+                    Command::Resume((!arg.is_empty()).then(|| arg.to_string()))
+                };
+                if cmds.send(c).is_err() {
+                    return false;
+                }
+                if !ui::side_chat() && done.recv().is_err() {
+                    // One stdin: wait until the workflow hands it back.
+                    return false;
+                }
+            }
+            _ => self.system(&format!("Unknown command `/{cmd}`.\n\n{HELP}")),
+        }
+        self.info();
+        true
+    }
+
+    fn switch_agent(&mut self, name: &str) {
+        if name.is_empty() {
+            let list = self
+                .cfg
+                .agents
+                .iter()
+                .map(|(n, a)| {
+                    let mark = if *n == self.agent { "▸" } else { " " };
+                    let ok = if agent::available(a) { "" } else { "  (not on PATH)" };
+                    format!("{mark} {n}  {}{ok}", a.command)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.system(&format!("Agents (`/agent <name>` to switch):\n{list}"));
+            return;
+        }
+        match self.cfg.agents.get(name) {
+            None => self.system(&format!("No agent `{name}`. `/agent` lists them.")),
+            Some(a) if !agent::available(a) => self.system(&format!("`{}` isn't on PATH, so `{name}` can't run here.", a.command)),
+            Some(_) => {
+                self.agent = name.to_string();
+                self.system(&format!("Now chatting with {name}. It gets the conversation so far with your next message."));
+            }
+        }
+    }
+
+    fn kb_command(&mut self, arg: &str) {
+        match arg {
+            "on" => {
+                self.kb_auto = true;
+                self.system("Knowledge base: every message is searched and the hits go with it. `/kb off` to stop.");
+            }
+            "off" => {
+                self.kb_auto = false;
+                self.system("Knowledge base: only on `/kb <query>`.");
+            }
+            "" => self.system(&format!(
+                "Knowledge base is {}; {} sources attached to your next message.\n`/kb <query>` attaches, `/kb on|off` toggles.",
+                if self.kb_auto { "on for every message" } else { "off" },
+                self.attached.len()
+            )),
+            q => match self.search(q) {
+                Ok(0) => self.system("Nothing new found."),
+                Ok(n) => {
+                    let list = self.attached.iter().rev().take(n).map(|h| format!("{:.2}  {}\n      {}", h.score, h.label, h.url)).collect::<Vec<_>>();
+                    self.system(&format!("Attached {n} sources to your next message:\n{}", list.into_iter().rev().collect::<Vec<_>>().join("\n")));
+                }
+                Err(e) => self.system(&format!("Knowledge base unavailable: {e:#}")),
+            },
+        }
+    }
+
+    /// Adds new hits to `attached`; returns how many.
+    fn search(&mut self, q: &str) -> Result<usize> {
+        let Some(kb) = &self.kb else { bail!("disabled in the config ([kb] enabled = false)") };
+        let mut n = 0;
+        for h in kb.search(q, self.cfg.kb.top_k)? {
+            if h.score >= self.cfg.kb.min_score && !self.attached.iter().any(|a| a.key() == h.key()) {
+                self.attached.push(h);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    // --------------------------------------------------------------- talking
+
+    fn prompt(&self, message: &str, work: Option<&ActiveWork>, resumed: bool) -> Result<String> {
+        let kb_block = kb::prompt_block(&self.attached, self.cfg.kb.max_chars);
+        let workflow = match work {
+            Some(w) => format!(
+                "\n## A workflow is running\n\nscarn is running the workflow `{}` on this repo right now. Its state (request, \
+                 criteria, proof, decisions, log) is in `{}`, the agents' reports in `{}/reports/`. Read them to answer \
+                 questions about it.\n",
+                w.slug,
+                w.state_md.display(),
+                w.dir.display()
+            ),
+            None => String::new(),
+        };
+        let mode_rules = if work.is_some() {
+            "- **Read only while the workflow runs**: don't change files, install anything or run commands that modify \
+             the tree; the workflow's agents are working in it, and its tests and review need it to hold still."
+        } else {
+            "- You may read and change files when the user asks you to; say what you changed."
+        };
+        // Turns this agent hasn't seen: all of them for a fresh agent, those
+        // with other agents since its session last ran for a resumed one.
+        let seen = if resumed { self.seen.get(&self.agent).copied().unwrap_or(0) } else { 0 };
+        let mut history = String::new();
+        let mut used = 0;
+        let mut parts = vec![];
+        for t in self.turns[seen.min(self.turns.len())..].iter().rev() {
+            let entry = format!("**{}:** {}\n\n", speaker(t), t.text.trim());
+            if used + entry.len() > MAX_HISTORY {
+                parts.push("(earlier messages left out)\n\n".to_string());
+                break;
+            }
+            used += entry.len();
+            parts.push(entry);
+        }
+        if !parts.is_empty() {
+            history.push_str(if resumed {
+                "## Meanwhile, the user talked to other agents\n\n"
+            } else {
+                "## The conversation so far\n\n"
+            });
+            for p in parts.into_iter().rev() {
+                history.push_str(&p);
+            }
+        }
+        if resumed {
+            // The agent remembers its own conversation: just what's new.
+            let mut p = String::new();
+            for block in [if work.is_some() { format!("{mode_rules}\n{workflow}") } else { String::new() }, kb_block, history] {
+                if !block.is_empty() {
+                    p.push_str(&block);
+                    p.push('\n');
+                }
+            }
+            p.push_str(message);
+            return Ok(p);
+        }
+        let vars: std::collections::HashMap<String, String> = [
+            ("git_root", self.root.display().to_string()),
+            ("mode_rules", mode_rules.to_string()),
+            ("workflow", workflow),
+            ("kb", kb_block),
+            ("history", history),
+            ("message", message.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        Ok(prompt::render(&prompt::template("chat.md")?, &vars))
+    }
+
+    fn say(&mut self, message: &str, shared: &Shared) {
+        if self.kb_auto
+            && let Err(e) = self.search(message)
+        {
+            self.system(&format!("Knowledge base unavailable: {e:#}"));
+        }
+        let Some(cfg) = self.cfg.agents.get(&self.agent).cloned() else { return };
+        let work = shared.active();
+        let session = self.sessions.get(&self.agent).cloned();
+        let resume_args: Vec<String> = match (&session, &cfg.resume) {
+            (Some(id), Some(args)) => args.iter().map(|a| a.replace("{session_id}", id)).collect(),
+            _ => vec![],
+        };
+        let resumed = !resume_args.is_empty();
+        let extra: Vec<String> = resume_args.into_iter().chain(self.chat_args(&cfg)).collect();
+        let text = match self.prompt(message, work.as_ref(), resumed) {
+            Ok(t) => t,
+            Err(e) => return self.system(&format!("{e:#}")),
+        };
+        self.n += 1;
+        let label = format!("chat-{}", self.n);
+        let prompt_file = self.dir.join(format!("{label}.prompt.md"));
+        let out_file = self.dir.join(format!("{label}.md"));
+        let result = agent::run_full(&Invocation {
+            agent_name: &self.agent,
+            agent: &cfg,
+            prompt: &text,
+            prompt_file: &prompt_file,
+            out_file: &out_file,
+            cwd: &self.root,
+            readonly: work.is_some(),
+            label: &label,
+            extra_args: &extra,
+        });
+        let now = chrono::Local::now().format("%H:%M").to_string();
+        match result {
+            Ok(out) => {
+                self.turns.push(Turn { role: "user".into(), who: "you".into(), text: message.into(), at: now.clone() });
+                self.turns.push(Turn { role: "assistant".into(), who: self.agent.clone(), text: out.report.clone(), at: now });
+                if let Some(id) = out.session_id
+                    && cfg.resume.is_some()
+                {
+                    self.sessions.insert(self.agent.clone(), id);
+                    // Its session now holds everything up to here.
+                    self.seen.insert(self.agent.clone(), self.turns.len());
+                }
+                self.cost += out.cost.unwrap_or(0.0);
+                self.attached.clear();
+                ui::chat_message("assistant", &self.agent, out.report.trim());
+                self.save();
+            }
+            Err(e) => self.system(&format!("{} failed: {e:#}", self.agent)),
+        }
+        self.info();
+    }
+}
+
+/// How a turn is introduced to an agent.
+fn speaker(t: &Turn) -> String {
+    match t.role.as_str() {
+        "user" => "User".into(),
+        "summary" => "Summary of the earlier conversation (compacted)".into(),
+        _ => format!("Assistant ({})", t.who),
+    }
+}
+
+/// A folder no other conversation has: `chats/<time>`, or `<time>-2`, …
+/// when two start in the same second.
+fn new_chat_dir(root: &Path) -> Result<PathBuf> {
+    let chats = project_dir(root).join("chats");
+    std::fs::create_dir_all(&chats)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for i in 1.. {
+        let dir = chats.join(if i == 1 { stamp.clone() } else { format!("{stamp}-{i}") });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
+}
+
+/// The chat thread: reads what the user types until they leave.
+pub fn chat_loop(mut s: ChatSession, shared: Arc<Shared>, cmds: Sender<Command>, done: Receiver<String>) {
+    s.info();
+    s.system(&format!(
+        "Chatting with {} in {}. `/run <request>` starts the workflow, `/help` lists the commands.",
+        s.agent,
+        s.root.display()
+    ));
+    loop {
+        // The main thread reports a workflow's end itself.
+        while done.try_recv().is_ok() {}
+        let line = match ui::chat_read() {
+            Some(l) => l,
+            // Input closed (Ctrl-D): keep the conversation.
+            None => {
+                s.save();
+                break;
+            }
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(cmd) = line.strip_prefix('/') {
+            if !s.command(cmd, &shared, &cmds, &done) {
+                break;
+            }
+            continue;
+        }
+        s.say(line, &shared);
+    }
+    let _ = cmds.send(Command::Quit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> ChatSession {
+        let cfg = Config::load(None).unwrap();
+        ChatSession {
+            root: PathBuf::from("/repo"),
+            cfg,
+            agent: "claude".into(),
+            sessions: HashMap::new(),
+            seen: HashMap::new(),
+            turns: vec![
+                Turn { role: "user".into(), who: "you".into(), text: "how is pagination done?".into(), at: String::new() },
+                Turn { role: "assistant".into(), who: "claude".into(), text: "offset/limit in api.rs".into(), at: String::new() },
+            ],
+            kb: None,
+            kb_auto: false,
+            attached: vec![],
+            dir: PathBuf::from("/tmp"),
+            n: 0,
+            cost: 0.0,
+        }
+    }
+
+    #[test]
+    fn discard_deletes_only_a_chat_folder() {
+        let mut s = session();
+        let outside = std::env::temp_dir().join(format!("scarn-discard-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        s.dir = outside.clone();
+        s.discard();
+        assert!(outside.exists(), "a folder outside ~/.scarn/work/<project>/chats was deleted");
+        assert!(s.turns.is_empty());
+        std::fs::remove_dir(&outside).unwrap();
+    }
+
+    #[test]
+    fn replays_the_conversation_to_a_fresh_agent() {
+        let s = session();
+        let p = s.prompt("and cursors?", None, false).unwrap();
+        assert!(p.contains("## The conversation so far"));
+        assert!(p.contains("**User:** how is pagination done?"));
+        assert!(p.contains("**Assistant (claude):** offset/limit"));
+        assert!(p.contains("and cursors?"));
+        assert!(p.contains("You may read and change files"));
+    }
+
+    #[test]
+    fn a_resumed_session_gets_only_whats_new() {
+        let mut s = session();
+        s.seen.insert("claude".into(), 2);
+        let p = s.prompt("and cursors?", None, true).unwrap();
+        assert_eq!(p, "and cursors?");
+    }
+
+    #[test]
+    fn a_resumed_session_hears_what_other_agents_were_told() {
+        let mut s = session();
+        s.seen.insert("claude".into(), 2);
+        s.turns.push(Turn { role: "user".into(), who: "you".into(), text: "asked codex something".into(), at: String::new() });
+        s.turns.push(Turn { role: "assistant".into(), who: "codex".into(), text: "codex answered".into(), at: String::new() });
+        let p = s.prompt("back to you", None, true).unwrap();
+        assert!(!p.contains("how is pagination done?"), "its own session has that");
+        assert!(p.contains("Meanwhile") && p.contains("asked codex something") && p.contains("Assistant (codex):** codex answered"));
+        assert!(p.ends_with("back to you"));
+    }
+
+    #[test]
+    fn during_a_workflow_the_chat_is_read_only_and_knows_where_to_look() {
+        let s = session();
+        let w = ActiveWork { slug: "add-cursors".into(), state_md: "/w/state.md".into(), dir: "/w".into() };
+        for resumed in [false, true] {
+            let p = s.prompt("why did review flag api.rs?", Some(&w), resumed).unwrap();
+            assert!(p.contains("Read only while the workflow runs"));
+            assert!(p.contains("/w/state.md"));
+        }
+    }
+
+    #[test]
+    fn context_for_a_workflow_keeps_the_latest_turns() {
+        let mut s = session();
+        for i in 0..400 {
+            s.turns.push(Turn { role: "user".into(), who: "you".into(), text: format!("message {i} {}", "x".repeat(40)), at: String::new() });
+        }
+        let c = s.context();
+        assert!(c.len() <= MAX_CONTEXT);
+        assert!(c.contains("message 399"));
+        assert!(!c.contains("how is pagination done?"));
+    }
+
+    #[test]
+    fn compact_prompt_carries_the_whole_conversation_and_the_focus() {
+        let s = session();
+        let p = s.compact_prompt("the pagination decision").unwrap();
+        assert!(p.contains("**User:** how is pagination done?"));
+        assert!(p.contains("**Assistant (claude):** offset/limit in api.rs"));
+        assert!(p.contains("keep especially: the pagination decision"));
+        assert!(!p.contains("{{"), "all placeholders filled");
+    }
+
+    #[test]
+    fn a_summary_stands_in_for_the_conversation() {
+        let mut s = session();
+        s.turns = vec![Turn { role: "summary".into(), who: "claude".into(), text: "Agreed: cursor pagination on created_at.".into(), at: String::new() }];
+        let p = s.prompt("go on", None, false).unwrap();
+        assert!(p.contains("**Summary of the earlier conversation (compacted):** Agreed: cursor pagination"));
+        assert!(s.context().contains("**summary of the earlier conversation**: Agreed"));
+    }
+
+    #[test]
+    fn chat_args_point_claude_memory_at_the_conversation() {
+        let mut s = session();
+        s.dir = PathBuf::from("/w/chats/x\"y");
+        let args = s.chat_args(&s.cfg.agents["claude"]);
+        assert_eq!(args[0], "--settings");
+        let v: serde_json::Value = serde_json::from_str(&args[1]).expect("still valid JSON with a quote in the path");
+        assert_eq!(v["autoMemoryDirectory"], "/w/chats/x\"y/memory");
+        assert!(s.chat_args(&s.cfg.agents["codex"]).is_empty());
+    }
+}
+

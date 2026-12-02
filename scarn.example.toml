@@ -1,0 +1,71 @@
+# Copy to ~/.config/scarn/config.toml (all projects) or <repo>/.scarn/config.toml
+# (this project; wins). Run `scarn config` to see the merged result.
+
+default_agent = "claude"
+
+# Which agent runs which step. Steps: profile, triage, environment, design,
+# diagnose, implement, test, review, firedrill, and chat (who plain `scarn` talks to).
+[steps]
+# chat = "claude"
+# review = "codex"       # a reviewer from another vendor doesn't share the author's blind spots
+# test = "copilot"
+
+# Override a preset or add any CLI. The prompt goes in via stdin (default),
+# as an argument ("arg": `{prompt}` in args) or as a file ("file": `{prompt_file}`).
+# The agent's stdout must end with the step's ```json result block.
+# `resume` (args put first, `{session_id}` filled in) lets the chat continue the
+# agent's own session instead of replaying the conversation each turn.
+[agents.claude]
+command = "claude"
+args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep"]
+readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*)"]
+output = "claude-stream-json"
+resume = ["--resume", "{session_id}"]
+# Added to every chat turn, `{chat_dir}` = the conversation's directory: gives each
+# conversation its own Claude memory, so /clear really starts over.
+chat_args = ["--settings", '{"autoMemoryDirectory":"{chat_dir}/memory"}']
+capabilities = ["kb-mcp"]   # it has raggamuffin's MCP tools too; add "browser" for firedrill
+
+# [agents.codex]
+# command = "codex"
+# args = ["exec", "--full-auto", "-"]
+# readonly_args = ["exec", "--sandbox", "read-only", "-"]
+
+# [agents.aider]
+# command = "aider"
+# args = ["--yes-always", "--message-file", "{prompt_file}"]
+# prompt_via = "file"
+
+[kb]
+enabled = true
+url = "http://127.0.0.1:8080"      # raggamuffin serve
+top_k = 6
+max_chars = 12000                  # retrieved text per prompt
+min_score = 0.0
+steps = ["triage", "design", "diagnose"]
+# filters = { space = "TEAMX" }    # or repo = "acme/payments", source = "confluence"
+
+[limits]
+passes = 3       # build passes per round before scarn stops and asks
+rounds = 3       # acceptance rounds before it suggests revisiting the design
+ask_rounds = 4   # times one step may come back with questions
+
+# profile = ".claude/gangbang.md"  # default: .scarn/profile.md, or an existing .claude/gangbang.md
+
+# Interface. Unlike [kb] and [limits], [ui] merges key by key: set `mode`
+# globally and an accent per repo, say. --ui / SCARN_UI override `mode`.
+[ui]
+mode = "auto"              # "auto" (dashboard on a terminal, simple in pipes) | "dashboard" | "simple"
+
+[ui.dashboard]
+sidebar_width = 26         # pipeline column, 16–60
+agent_pane = 58            # % of the right side for agent output (20–80); the tabs get the rest
+default_tab = "log"        # log | proof | decisions | knowledge | state
+accent = "#b4a4e6"         # lavender; a colour name, index ("208") or "#rrggbb"
+show_cost = true           # the $ counter in the header
+tool_calls = "all"         # "all" | "errors" | "none": how much agent activity to stream
+
+[ui.simple]
+agent_output = "full"      # "full" (as it comes) | "tail" (last lines when the agent finishes) | "none"
+tail_lines = 8             # with "tail"
+color = true               # also off when NO_COLOR is set

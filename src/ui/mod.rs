@@ -1,0 +1,209 @@
+//! Everything the user sees or answers goes through a `Frontend`: the
+//! plain line-by-line one (`simple`) or the full-screen `dashboard`. The
+//! engine calls the free functions below and never prints on its own.
+
+mod dashboard;
+mod simple;
+pub mod theme;
+
+use std::fmt;
+use std::sync::OnceLock;
+
+use anyhow::{Result, anyhow};
+
+use crate::config::{UiConfig, UiMode};
+use crate::results::Ask;
+use crate::state::State;
+
+// The simple UI's colours: the soft tones of `theme` from the 256 colours,
+// which every terminal has.
+pub const DIM: &str = "\x1b[38;5;245m";
+pub const BOLD: &str = "\x1b[1m";
+pub const CYAN: &str = "\x1b[38;5;110m";
+pub const YELLOW: &str = "\x1b[38;5;180m";
+pub const GREEN: &str = "\x1b[38;5;108m";
+pub const RED: &str = "\x1b[38;5;174m";
+pub const RESET: &str = "\x1b[0m";
+
+/// The user chose to stop here; `scarn resume` continues from the same step.
+#[derive(Debug)]
+pub struct Paused;
+
+impl fmt::Display for Paused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("paused")
+    }
+}
+
+impl std::error::Error for Paused {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Mode {
+    /// Line by line, in the normal terminal flow.
+    Simple,
+    /// Full screen: pipeline, live agent output, state tabs.
+    Dashboard,
+}
+
+pub trait Frontend: Send + Sync {
+    /// A step starts.
+    fn step(&self, title: &str);
+    fn info(&self, text: &str);
+    fn warn(&self, text: &str);
+    /// A block of information, nothing to answer.
+    fn panel(&self, title: &str, body: &str);
+    /// Pick one option; `body` is shown with it (may be empty).
+    fn choose(&self, title: &str, body: &str, options: &[&str]) -> Result<usize>;
+    fn confirm(&self, title: &str, body: &str) -> Result<bool>;
+    fn input(&self, prompt: &str) -> Result<String>;
+    fn multiline(&self, prompt: &str) -> Result<String>;
+    /// An agent's question: returns the answer text (an option, the
+    /// recommendation, or the user's own words).
+    fn question(&self, step: &str, ask: &Ask) -> Result<String>;
+    fn agent_started(&self, label: &str, agent: &str);
+    fn agent_line(&self, label: &str, line: &str);
+    fn agent_finished(&self, label: &str, secs: u64, ok: bool, cost: Option<f64>);
+    fn state(&self, st: &State);
+    /// The run is over (done, paused or failed): last words, then the
+    /// terminal is the user's again.
+    fn finish(&self, outcome: &str, ok: bool);
+
+    /// The next thing the user types in the chat; None when they've left.
+    fn chat_read(&self) -> Option<String>;
+    /// `role`: assistant | system.
+    fn chat_message(&self, role: &str, who: &str, text: &str);
+    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, cost: f64);
+    /// Empties the chat window.
+    fn chat_clear(&self);
+    /// A workflow starts or ends inside a chat session.
+    fn workflow_active(&self, active: bool);
+    /// Can the user chat while a workflow runs? (Not with one stdin.)
+    fn side_chat(&self) -> bool;
+    /// Leave without waiting for a key.
+    fn close(&self, outcome: &str);
+}
+
+static FRONTEND: OnceLock<Box<dyn Frontend>> = OnceLock::new();
+
+fn fe() -> &'static dyn Frontend {
+    FRONTEND.get_or_init(|| Box::new(simple::Simple::default())).as_ref()
+}
+
+/// Picks the frontend for this process. Call once, before anything is shown.
+pub fn init(mode: Mode, cfg: &UiConfig) -> Result<()> {
+    let f: Box<dyn Frontend> = match mode {
+        Mode::Simple => Box::new(simple::Simple::new(cfg.simple.clone())),
+        Mode::Dashboard => Box::new(dashboard::Dashboard::start(cfg.dashboard.clone())?),
+    };
+    FRONTEND.set(f).map_err(|_| anyhow!("the frontend is already set"))
+}
+
+/// The flag or SCARN_UI wins, then `ui.mode` from the config, then auto.
+pub fn resolve_mode(flag: Option<Mode>, cfg: &UiConfig) -> Mode {
+    match (flag, cfg.mode) {
+        (Some(m), _) => m,
+        (None, UiMode::Dashboard) => Mode::Dashboard,
+        (None, UiMode::Simple) => Mode::Simple,
+        (None, UiMode::Auto) => default_mode(),
+    }
+}
+
+/// Dashboard on an interactive terminal, simple otherwise (pipes, CI).
+pub fn default_mode() -> Mode {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() { Mode::Dashboard } else { Mode::Simple }
+}
+
+pub fn step(s: &str) {
+    fe().step(s)
+}
+pub fn info(s: &str) {
+    fe().info(s)
+}
+pub fn warn(s: &str) {
+    fe().warn(s)
+}
+pub fn panel(title: &str, body: &str) {
+    fe().panel(title, body)
+}
+pub fn choose(prompt: &str, options: &[&str]) -> Result<usize> {
+    fe().choose(prompt, "", options)
+}
+pub fn choose_in(title: &str, body: &str, options: &[&str]) -> Result<usize> {
+    fe().choose(title, body, options)
+}
+pub fn confirm(prompt: &str) -> Result<bool> {
+    fe().confirm(prompt, "")
+}
+pub fn confirm_in(title: &str, body: &str) -> Result<bool> {
+    fe().confirm(title, body)
+}
+pub fn ask(prompt: &str) -> Result<String> {
+    fe().input(prompt)
+}
+pub fn multiline(prompt: &str) -> Result<String> {
+    fe().multiline(prompt)
+}
+pub fn question(step: &str, ask: &Ask) -> Result<String> {
+    fe().question(step, ask)
+}
+pub fn agent_started(label: &str, agent: &str) {
+    fe().agent_started(label, agent)
+}
+pub fn agent_line(label: &str, line: &str) {
+    fe().agent_line(label, line)
+}
+pub fn agent_finished(label: &str, secs: u64, ok: bool, cost: Option<f64>) {
+    fe().agent_finished(label, secs, ok, cost)
+}
+pub fn state(st: &State) {
+    fe().state(st)
+}
+pub fn finish(outcome: &str, ok: bool) {
+    fe().finish(outcome, ok)
+}
+pub fn chat_read() -> Option<String> {
+    fe().chat_read()
+}
+pub fn chat_message(role: &str, who: &str, text: &str) {
+    fe().chat_message(role, who, text)
+}
+pub fn chat_info(agent: &str, kb_auto: bool, attached: usize, cost: f64) {
+    fe().chat_info(agent, kb_auto, attached, cost)
+}
+pub fn chat_clear() {
+    fe().chat_clear()
+}
+pub fn workflow_active(active: bool) {
+    fe().workflow_active(active)
+}
+pub fn side_chat() -> bool {
+    fe().side_chat()
+}
+pub fn close(outcome: &str) {
+    fe().close(outcome)
+}
+
+/// Drops ANSI escape sequences (agents' colored output).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || (c.is_control() && c != '\t') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
