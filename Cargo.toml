@@ -6,6 +6,7 @@ description = "Agent-agnostic harness for the gangbang workflow"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = "0.28"

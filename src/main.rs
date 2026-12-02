@@ -7,6 +7,7 @@ mod config;
 mod git;
 mod kb;
 mod prompt;
+mod report;
 mod results;
 mod state;
 mod ui;
@@ -18,7 +19,7 @@ use std::sync::{Arc, mpsc};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use config::{BUILTIN_STEPS, Config};
+use config::Config;
 use state::{Pos, State};
 use workflow::defs::{self, Layers};
 use ui::{BOLD, DIM, GREEN, RED, RESET};
@@ -32,13 +33,17 @@ Without a command, scarn opens the chat with `[steps] chat` (else `default_agent
 In the chat:
   /run <request>   start the workflow, with the conversation as its context
   /resume [slug]   continue unfinished work
+  /list, /doctor   what `scarn list` and `scarn doctor` print
   /agent [name]    list the agents, or switch
   /kb <query>      attach knowledge-base sources to the next message; /kb on|off for every message
   /compact [focus] the agent summarizes the conversation, the summary replaces it
   /clear           clear the window and forget the conversation
   /help, /quit (save, discard or stay)
 In the dashboard the chat stays open while a workflow runs (read-only): `c` opens a chat
-pane, Ctrl-W switches between chat and workflow. Chats are saved in ~/.scarn/work/<project>/chats/."
+pane, Ctrl-W switches between chat and workflow. Chats are saved in ~/.scarn/work/<project>/chats/.
+Mouse in the dashboard: drag copies text from one pane (OSC 52; tmux needs `set -g set-clipboard on`),
+click focuses a pane, the wheel scrolls it. Shift/Option-drag selects natively; `[ui.dashboard]
+mouse = false` turns it off."
 )]
 struct Cli {
     /// Repository to work in (default: the current directory).
@@ -307,22 +312,7 @@ fn chat_session(cwd: &Path, flag: Option<ui::Mode>, agent: Option<String>) -> Re
 }
 
 fn list(cwd: &Path) -> Result<()> {
-    let root = git::root(cwd)?;
-    let all = State::list(&root);
-    if all.is_empty() {
-        println!("No work in {}.", root.display());
-    }
-    for s in all {
-        println!(
-            "{BOLD}{}{RESET}  {}  next: {}  round {} pass {}\n  {DIM}{}{RESET}",
-            s.slug,
-            s.workflow_name(),
-            s.position(),
-            s.round,
-            s.build_pass,
-            s.log.last().map(String::as_str).unwrap_or("")
-        );
-    }
+    println!("{}", report::list(&git::root(cwd)?));
     Ok(())
 }
 
@@ -360,72 +350,8 @@ fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result
     Ok(())
 }
 
-fn doctor(cwd: &std::path::Path) -> Result<()> {
-    let ok = |b: bool| if b { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") };
-    let root = git::root(cwd);
-    println!("git root     {}", root.as_ref().map(|r| r.display().to_string()).unwrap_or_else(|e| format!("{RED}{e}{RESET}")));
-    let cfg = Config::load(root.as_ref().ok().map(|p| p.as_path()))?;
-    println!(
-        "config       {}",
-        if cfg.loaded_from.is_empty() { "built-in defaults".into() } else { cfg.loaded_from.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ") }
-    );
-    if let Ok(r) = &root {
-        let p = cfg.profile_path(r);
-        println!("profile      {} {}", p.display(), ok(p.exists()));
-    }
-    let layers = Layers::new(root.as_ref().ok().map(|p| p.as_path()));
-    println!("\nsteps");
-    let (workflows, _) = defs::load_all(&layers, &cfg);
-    let mut shown: Vec<(String, Option<String>)> = BUILTIN_STEPS.iter().map(|s| (s.to_string(), None)).collect();
-    for w in &workflows {
-        for e in &w.entries {
-            if !shown.iter().any(|(n, _)| *n == e.id) {
-                shown.push((e.id.clone(), Some(e.agent.clone().unwrap_or_default())));
-            }
-        }
-    }
-    for (step, entry_agent) in &shown {
-        let found = match entry_agent {
-            None => cfg.agent_for(step),
-            Some(a) => cfg.agent_named((!a.is_empty()).then_some(a.as_str())),
-        };
-        match found {
-            Ok((name, a)) => println!("  {:<12} {:<10} {} {}", step, name, a.command, ok(agent::available(a))),
-            Err(e) => println!("  {:<12} {RED}{e:#}{RESET}", step),
-        }
-    }
-    println!("\nworkflows");
-    for (name, source) in layers.workflows() {
-        match workflows.iter().find(|w| w.name == name) {
-            Some(w) => println!("  {:<12} {}\n  {:<12} {DIM}{source}{RESET}", name, w.route(), ""),
-            None => println!("  {:<12} {RED}doesn't load{RESET} {DIM}{source}{RESET}", name),
-        }
-    }
-    let problems = defs::check(&cfg, &layers);
-    if problems.is_empty() {
-        println!("  steps and workflows {}", ok(true));
-    }
-    for p in &problems {
-        println!("  {RED}problem{RESET} {p}");
-    }
-    print!("\nknowledge base");
-    if !cfg.kb.enabled {
-        println!("  disabled");
-    } else {
-        println!("  injected into: {}", match &cfg.kb.steps {
-            Some(l) => l.join(", "),
-            None => "triage, and the steps whose frontmatter or entry sets `kb: true`".into(),
-        });
-        for (name, s) in cfg.kb.sources().iter().filter(|(_, s)| !s.enabled) {
-            println!("  {:<12} {DIM}disabled ({}){RESET}", name, s.url.as_deref().unwrap_or_default());
-        }
-        for (name, what, health) in kb::KnowledgeBases::from_config(&cfg.kb).map(|k| k.health()).unwrap_or_default() {
-            match health {
-                Ok(()) => println!("  {:<12} {what} {}", name, ok(true)),
-                Err(e) => println!("  {:<12} {RED}{e:#}{RESET}\n  {:<12} start it: raggamuffin serve (needs Qdrant)", name, ""),
-            }
-        }
-    }
+fn doctor(cwd: &Path) -> Result<()> {
+    print!("{}", report::doctor(cwd)?);
     Ok(())
 }
 

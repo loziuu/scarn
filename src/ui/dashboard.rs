@@ -3,20 +3,24 @@
 //! engine sends it messages, and blocks on a reply channel whenever it
 //! needs the user.
 
+use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use base64::Engine;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::DefaultTerminal;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 
 use super::theme::{ACCENT, CHIP, ERR, INFO, INK, LINK, MUTED, OK, SOFT, WARN, c};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Tabs};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Tabs};
 use ratatui::Frame;
 
 use super::{Frontend, Paused, strip_ansi};
@@ -71,28 +75,45 @@ pub struct Dashboard {
     inbox: Mutex<Receiver<String>>,
 }
 
+/// The terminal modes the dashboard sets after ratatui enters the
+/// alternate screen, and clears before it leaves (the terminal keeps
+/// separate keyboard flag stacks per screen).
+///
 /// Most terminals send the same bytes for Enter and Shift-Enter. Asking for
 /// the kitty keyboard protocol's disambiguated codes lets the chat tell them
 /// apart where the terminal supports it (kitty, WezTerm, foot, Ghostty);
-/// others ignore the request. On is called after ratatui enters the
-/// alternate screen, and off before it leaves, because the terminal keeps
-/// separate flag stacks per screen. Turning it on also hooks panics, so a
-/// crash doesn't leave the shell in kitty-keyboard mode. Errors are ignored:
-/// a terminal that can't do it just keeps plain Enter.
-fn keyboard_enhancement(on: bool) {
-    use crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+/// others ignore the request. With `mouse`, the app also captures the mouse,
+/// so a drag can be kept inside one pane (the terminal's own selection runs
+/// across the whole screen). Turning the modes on also hooks panics, so a
+/// crash doesn't leave the shell in kitty-keyboard or mouse mode. Errors are
+/// ignored: a terminal that can't do it just keeps plain Enter.
+fn terminal_modes(on: bool, mouse: bool) {
     if on {
         // Runs before ratatui's own hook (installed by try_init), which
         // leaves the alternate screen.
         let next = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+            let _ = write_modes(&mut std::io::stdout(), false, mouse);
             next(info);
         }));
-        let _ = crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
-    } else {
-        let _ = crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = write_modes(&mut std::io::stdout(), on, mouse);
+}
+
+fn write_modes(out: &mut impl Write, on: bool, mouse: bool) -> std::io::Result<()> {
+    use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    if on {
+        crossterm::queue!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        if mouse {
+            crossterm::queue!(out, EnableMouseCapture)?;
+        }
+    } else {
+        crossterm::queue!(out, PopKeyboardEnhancementFlags)?;
+        if mouse {
+            crossterm::queue!(out, DisableMouseCapture)?;
+        }
+    }
+    out.flush()
 }
 
 impl Dashboard {
@@ -102,11 +123,12 @@ impl Dashboard {
         // ratatui::init enters the alternate screen and raw mode, and
         // installs a panic hook that restores the terminal.
         let terminal = ratatui::try_init()?;
-        keyboard_enhancement(true);
+        let mouse = cfg.mouse;
+        terminal_modes(true, mouse);
         let thread = std::thread::Builder::new().name("dashboard".into()).spawn(move || {
             let mut app = App::new(cfg, chat_tx);
             let r = app.run(terminal, rx);
-            keyboard_enhancement(false);
+            terminal_modes(false, mouse);
             ratatui::restore();
             if let Err(e) = r {
                 eprintln!("dashboard: {e:#}");
@@ -115,7 +137,7 @@ impl Dashboard {
         let thread = match thread {
             Ok(t) => t,
             Err(e) => {
-                keyboard_enhancement(false);
+                terminal_modes(false, mouse);
                 ratatui::restore();
                 return Err(e.into());
             }
@@ -254,6 +276,34 @@ enum Focus {
     Tabs,
 }
 
+/// A part of the screen a drag can select in. `draw` lists them for each
+/// frame; everything else (sidebars, header, footer, borders, tab titles,
+/// the Message box) can't be selected.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Region {
+    /// Index among the agent panes shown.
+    Agent(usize),
+    Tabs,
+    Chat,
+    Dialog,
+}
+
+/// A drag, in screen cells, kept inside the region it started in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Selection {
+    region: Region,
+    rect: Rect,
+    anchor: Position,
+    cursor: Position,
+    /// Released and copied; it stays highlighted until the next input.
+    done: bool,
+}
+
+/// Rows a wheel notch scrolls.
+const WHEEL: usize = 3;
+/// How long the footer shows a notice.
+const NOTICE: Duration = Duration::from_secs(3);
+
 struct Modal {
     req: Request,
     reply: Sender<Reply>,
@@ -266,6 +316,8 @@ struct Modal {
     /// Some while typing.
     input: Option<String>,
     body_scroll: u16,
+    /// The furthest the body can scroll, from the last draw.
+    body_max: Cell<u16>,
     /// Keys in the first moments are dropped: the user may have been
     /// typing in the chat when the dialog popped up.
     opened: Instant,
@@ -322,6 +374,19 @@ struct App {
     tab_scroll: usize,
     overlay: Overlay,
     quit: bool,
+    /// `draw` drops it when its region moved or went away, so it's a Cell.
+    selection: Cell<Option<Selection>>,
+    /// The selectable regions of the last frame, filled by `draw`.
+    regions: RefCell<Vec<(Region, Rect)>>,
+    /// The last frame while there is a selection: a release copies from it,
+    /// so what's copied is what was on screen.
+    last: RefCell<Buffer>,
+    /// How far a top-reading tab can scroll, from the last draw.
+    tab_max: Cell<usize>,
+    /// Text for the terminal's clipboard; `run` sends it.
+    copied: Option<String>,
+    /// A footer message and when it was set.
+    notice: Option<(String, Instant)>,
 }
 
 impl App {
@@ -354,6 +419,12 @@ impl App {
             tab_scroll: 0,
             overlay: Overlay::None,
             quit: false,
+            selection: Cell::new(None),
+            regions: RefCell::new(vec![]),
+            last: RefCell::new(Buffer::default()),
+            tab_max: Cell::new(0),
+            copied: None,
+            notice: None,
         }
     }
 
@@ -366,10 +437,14 @@ impl App {
             // Input first, then whatever the engine sent; redraw at least
             // every 80 ms for the spinners and clocks.
             if event::poll(Duration::from_millis(0))? {
-                if let Event::Key(k) = event::read()?
-                    && k.kind == KeyEventKind::Press
-                {
-                    self.key(k);
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k),
+                    Event::Mouse(m) => self.mouse(m),
+                    _ => {}
+                }
+                if let Some(text) = self.copied.take() {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(osc52(&text).as_bytes()).and_then(|_| out.flush());
                 }
                 continue;
             }
@@ -496,6 +571,7 @@ impl App {
     // ------------------------------------------------------------------ keys
 
     fn key(&mut self, k: KeyEvent) {
+        self.selection.set(None);
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::Finished { outcome, ok, done } => {
@@ -506,7 +582,7 @@ impl App {
             Overlay::QuitConfirm => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     crate::agent::kill_all();
-                    keyboard_enhancement(false);
+                    terminal_modes(false, self.cfg.mouse);
                     ratatui::restore();
                     if self.workflow_active || !self.chat_mode {
                         eprintln!("Stopped. The interrupted step runs again on `scarn resume`.");
@@ -623,16 +699,118 @@ impl App {
         }
     }
 
+    // ----------------------------------------------------------------- mouse
+
+    fn mouse(&mut self, m: MouseEvent) {
+        // The quit confirmation and the finished box take keys only, so a
+        // stray click can't close them.
+        if !self.cfg.mouse || !matches!(self.overlay, Overlay::None | Overlay::Modal(_)) {
+            return;
+        }
+        let at = Position::new(m.column, m.row);
+        let hit = self.regions.borrow().iter().copied().find(|(_, r)| r.contains(at));
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection.set(hit.map(|(region, rect)| Selection { region, rect, anchor: at, cursor: at, done: false }));
+                match hit {
+                    Some((Region::Agent(_), _)) => self.focus = Focus::Agent,
+                    Some((Region::Tabs, _)) => self.focus = Focus::Tabs,
+                    _ => {}
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(s) = self.selection.get()
+                    && !s.done
+                {
+                    self.selection.set(Some(Selection { cursor: clamp(at, s.rect), ..s }));
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(s) = self.selection.get().filter(|s| !s.done) else { return };
+                let s = Selection { cursor: clamp(at, s.rect), done: true, ..s };
+                if s.cursor == s.anchor {
+                    // A click, not a drag.
+                    self.selection.set(None);
+                    return;
+                }
+                self.selection.set(Some(s));
+                let rows = selection_rows(s.rect, s.anchor, s.cursor);
+                self.copied = Some(selection_text(&self.last.borrow(), &rows));
+                let n = rows.len();
+                self.notice = Some((format!("copied {n} line{}", if n == 1 { "" } else { "s" }), Instant::now()));
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.selection.set(None);
+                if let Some((region, _)) = hit {
+                    self.wheel(region, m.kind == MouseEventKind::ScrollUp);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Up shows earlier content in the region, down later.
+    fn wheel(&mut self, region: Region, up: bool) {
+        // Panes that follow their end count rows back from it.
+        let back = |v: &mut usize| if up { *v += WHEEL } else { *v = v.saturating_sub(WHEEL) };
+        match region {
+            Region::Agent(_) => back(&mut self.agent_scroll),
+            Region::Chat => back(&mut self.chat_scroll),
+            Region::Tabs if self.tab == 0 => back(&mut self.tab_scroll),
+            Region::Tabs => self.tab_scroll = if up { self.tab_scroll.saturating_sub(WHEEL) } else { (self.tab_scroll + WHEEL).min(self.tab_max.get()) },
+            Region::Dialog => {
+                if let Overlay::Modal(m) = &mut self.overlay {
+                    m.body_scroll = if up { m.body_scroll.saturating_sub(WHEEL as u16) } else { (m.body_scroll + WHEEL as u16).min(m.body_max.get()) };
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ draw
 
+    fn region(&self, region: Region, rect: Rect) {
+        if !rect.is_empty() {
+            self.regions.borrow_mut().push((region, rect));
+        }
+    }
+
+    /// A dialog takes the mouse: only its body can be selected.
+    fn modal_regions(&self, body: Option<Rect>) {
+        self.regions.borrow_mut().clear();
+        if let Some(r) = body {
+            self.region(Region::Dialog, r);
+        }
+    }
+
+    /// Drops a selection whose region moved or went away (resize, chat
+    /// pane, dialog, split panes), and highlights the rest.
+    fn paint_selection(&self, f: &mut Frame) {
+        let Some(s) = self.selection.get() else { return };
+        if !self.regions.borrow().contains(&(s.region, s.rect)) {
+            self.selection.set(None);
+            return;
+        }
+        let buf = f.buffer_mut();
+        *self.last.borrow_mut() = buf.clone();
+        for (y, x0, x1) in selection_rows(s.rect, s.anchor, s.cursor) {
+            for x in x0..=x1 {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+    }
+
     fn draw(&self, f: &mut Frame) {
+        self.regions.borrow_mut().clear();
         let full = f.area();
         if full.width < 60 || full.height < 15 {
             // Too small for the panes: say so, but keep any dialog answerable.
             f.render_widget(Paragraph::new("scarn: enlarge the terminal (60×15)".fg(c(MUTED))), full);
             if let Overlay::Modal(m) = &self.overlay {
-                m.draw(f, full);
+                self.modal_regions(m.draw(f, full));
             }
+            self.paint_selection(f);
             return;
         }
         let [header, body, footer] = Layout::vertical([Constraint::Length(2), Constraint::Min(8), Constraint::Length(1)]).areas(f.area());
@@ -655,7 +833,7 @@ impl App {
         self.draw_footer(f, footer);
         match &self.overlay {
             Overlay::None => {}
-            Overlay::Modal(m) => m.draw(f, main),
+            Overlay::Modal(m) => self.modal_regions(m.draw(f, main)),
             Overlay::QuitConfirm if self.chat_mode && !self.workflow_active => draw_box(
                 f,
                 " Leave the chat? ",
@@ -685,6 +863,10 @@ impl App {
                 draw_box(f, if *ok { " Finished " } else { " Stopped " }, if *ok { c(OK) } else { c(WARN) }, lines);
             }
         }
+        if matches!(self.overlay, Overlay::QuitConfirm | Overlay::Finished { .. }) {
+            self.regions.borrow_mut().clear();
+        }
+        self.paint_selection(f);
     }
 
     fn spinner(&self) -> &'static str {
@@ -768,11 +950,12 @@ impl App {
         let shown: Vec<&AgentPane> = if running.is_empty() { steps.last().copied().into_iter().collect() } else { running };
         if shown.is_empty() {
             let block = pane_block(" Agent ", self.focus == Focus::Agent, self.accent);
+            self.region(Region::Agent(0), block.inner(area));
             f.render_widget(Paragraph::new("\n  No agent has run yet.".fg(c(MUTED))).block(block), area);
             return;
         }
         let areas = Layout::horizontal(vec![Constraint::Ratio(1, shown.len() as u32); shown.len()]).split(area);
-        for (a, r) in shown.iter().zip(areas.iter()) {
+        for (i, (a, r)) in shown.iter().zip(areas.iter()).enumerate() {
             let status = match a.ended {
                 None => Span::from(format!(" {} {}s ", self.spinner(), a.started.elapsed().as_secs())).fg(c(INFO)),
                 Some((s, true)) => Span::from(format!(" ✓ {s}s ")).fg(c(OK)),
@@ -781,6 +964,7 @@ impl App {
             let title = Line::from(vec![Span::from(format!(" {} ", a.label)).bold(), Span::from("→ "), Span::from(a.agent.clone()).fg(self.accent), status]);
             let block = pane_block("", self.focus == Focus::Agent, self.accent).title(title);
             let inner = block.inner(*r);
+            self.region(Region::Agent(i), inner);
             let wrapped: Vec<(String, Style)> = a
                 .lines
                 .iter()
@@ -897,6 +1081,7 @@ impl App {
         let inner = block.inner(area);
         f.render_widget(block, area);
         let [bar, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+        self.region(Region::Tabs, content);
         let counts = self.st.as_ref().map(|st| [self.log.len(), st.proof.len(), st.decisions.len(), st.context.len(), 0]).unwrap_or([self.log.len(), 0, 0, 0, 0]);
         let titles: Vec<Line> = TABS
             .iter()
@@ -913,6 +1098,7 @@ impl App {
         let wrapped: Vec<(String, Style)> =
             self.tab_lines().into_iter().flat_map(|(l, s)| wrap(&l, content.width as usize).into_iter().map(move |w| (w, s))).collect();
         // The log follows its end; the other tabs read from the top.
+        self.tab_max.set(wrapped.len().saturating_sub(content.height as usize));
         let lines: Vec<(String, Style)> = if self.tab == 0 {
             tail(&wrapped, content.height as usize, self.tab_scroll).to_vec()
         } else {
@@ -945,6 +1131,13 @@ impl App {
             spans.push(Span::from(format!(" {d}  ")).fg(c(MUTED)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
+        if let Some((text, at)) = &self.notice
+            && at.elapsed() < NOTICE
+        {
+            let text = format!(" {text} ");
+            let w = (text.chars().count() as u16).min(area.width);
+            f.render_widget(Paragraph::new(text.fg(c(OK))), Rect { x: area.right() - w, width: w, ..area });
+        }
     }
 
     // ------------------------------------------------------------------ chat
@@ -992,7 +1185,7 @@ impl App {
     /// workflow view.
     fn draw_chat(&self, f: &mut Frame, area: Rect, pane: bool) {
         let busy = self.chat_busy();
-        let input_w = area.width.saturating_sub(4) as usize;
+        let input_w = area.width.saturating_sub(6) as usize;
         let mut input_lines: Vec<String> = format!("{}▏", self.input).split('\n').flat_map(|l| wrap(l, input_w)).collect();
         let max_input = if pane { 3 } else { 6 };
         if input_lines.len() > max_input {
@@ -1002,37 +1195,48 @@ impl App {
 
         let title = if pane { format!(" Chat · {} (read-only while the workflow runs) ", self.chat_agent) } else { " Chat ".to_string() };
         let block = pane_block(&title, true, self.accent);
-        let inner = block.inner(conv);
+        let inner = block.inner(conv).inner(Margin { horizontal: 2, vertical: 1 });
+        self.region(Region::Chat, inner);
         f.render_widget(block, conv);
-        let width = inner.width.saturating_sub(1) as usize;
-        let mut rows: Vec<(String, Style)> = vec![];
+        let width = (inner.width as usize).min(CHAT_MAX_WIDTH);
+        let muted = Style::new().fg(c(MUTED));
+        let header = |who: &str, at: &str, color: Color| {
+            Line::from(vec![Span::styled("▍ ", Style::new().fg(color)), Span::styled(who.to_string(), Style::new().fg(color).bold()), Span::styled(format!(" · {at}"), muted)])
+        };
+        let mut rows: Vec<Line<'static>> = vec![];
         for e in &self.chat {
+            let notice = !matches!(e.role.as_str(), "user" | "assistant");
+            if !rows.is_empty() {
+                rows.extend(std::iter::repeat_n(Line::default(), if notice { 1 } else { 2 }));
+            }
             match e.role.as_str() {
                 "user" => {
-                    rows.push((format!("you  {}", e.at), Style::new().fg(self.accent).bold()));
+                    rows.push(header("you", &e.at, self.accent));
                     for l in e.text.lines() {
-                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| (format!("  {w}"), Style::new())));
+                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::from(format!("  {w}"))));
                     }
                 }
                 "assistant" => {
-                    rows.push((format!("{}  {}", e.who, e.at), Style::new().fg(c(INFO)).bold()));
+                    rows.push(header(&e.who, &e.at, c(INFO)));
                     rows.extend(markdown_rows(&e.text, width.saturating_sub(2)));
                 }
                 _ => {
                     for l in e.text.lines() {
-                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| (format!("· {w}"), Style::new().fg(c(SOFT)))));
+                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::styled(format!("· {w}"), Style::new().fg(c(SOFT)))));
                     }
                 }
             }
-            rows.push((String::new(), Style::new()));
         }
         if let Some(a) = busy {
-            rows.push((format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
+            if !rows.is_empty() {
+                rows.extend([Line::default(), Line::default()]);
+            }
+            rows.push(Line::styled(format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
             for l in a.lines.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| (format!("  {w}"), Style::new().fg(c(MUTED)))));
+                rows.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
             }
         }
-        let shown: Vec<Line> = tail(&rows, inner.height as usize, self.chat_scroll).iter().map(|(t, s)| Line::styled(t.clone(), *s)).collect();
+        let shown = tail(&rows, inner.height as usize, self.chat_scroll).to_vec();
         f.render_widget(Paragraph::new(shown), inner);
 
         let hint = match busy {
@@ -1043,38 +1247,92 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(if busy.is_some() { c(MUTED) } else { self.accent }))
             .title(" Message ")
-            .title(Line::from(hint).right_aligned().fg(c(MUTED)));
+            .title(Line::from(hint).right_aligned().fg(c(MUTED)))
+            .padding(Padding::horizontal(1));
         f.render_widget(Paragraph::new(input_lines.join("\n")).block(block), input);
     }
 }
+
+/// Chat lines wrap at this many columns so prose stays readable on wide terminals.
+const CHAT_MAX_WIDTH: usize = 100;
 
 fn is_chat(label: &str) -> bool {
     label.starts_with("chat-")
 }
 
-/// Light markdown for answers: headings bold, code blocks set apart.
-fn markdown_rows(text: &str, width: usize) -> Vec<(String, Style)> {
+/// Light markdown for answers: headings, bullet and numbered lists with
+/// hanging indents, quotes, `**bold**`, `` `code` `` and fenced code blocks.
+/// Each row is at most `width + 2` columns, its indent included.
+fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
+    let muted = Style::new().fg(c(MUTED));
     let mut rows = vec![];
     let mut fence = false;
     for l in text.lines() {
         if l.trim_start().starts_with("```") {
             fence = !fence;
-            rows.push((format!("  {}", if fence { "┌──" } else { "└──" }), Style::new().fg(c(MUTED))));
+            rows.push(Line::styled(format!("  {}", if fence { "┌──" } else { "└──" }), muted));
             continue;
         }
-        let (style, prefix) = if fence {
-            (Style::new().fg(c(WARN)), "  │ ")
-        } else if l.starts_with('#') {
-            (Style::new().bold(), "  ")
+        if fence {
+            for w in wrap(l, width.saturating_sub(2).max(1)) {
+                rows.push(Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, Style::new().fg(c(WARN)))]));
+            }
+            continue;
+        }
+        let indent = l.len() - l.trim_start().len();
+        let t = l.trim_start();
+        let numbered = t.split_once(". ").filter(|(n, _)| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+        let (lead, lead_style, body, base) = if t.starts_with('#') {
+            ("  ".to_string(), Style::new(), t.trim_start_matches('#').trim_start(), Style::new().bold())
+        } else if let Some(b) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
+            (format!("  {}• ", " ".repeat(indent)), Style::new().fg(c(INFO)), b, Style::new())
+        } else if let Some((n, b)) = numbered {
+            (format!("  {}{n}. ", " ".repeat(indent)), Style::new().fg(c(INFO)), b, Style::new())
+        } else if let Some(b) = t.strip_prefix("> ").or_else(|| t.strip_prefix('>')) {
+            ("  ▎ ".to_string(), muted, b, Style::new().fg(c(SOFT)).italic())
         } else {
-            (Style::new(), "  ")
+            ("  ".to_string(), Style::new(), l, Style::new())
         };
-        let text = if !fence && l.starts_with('#') { l.trim_start_matches('#').trim_start().to_string() } else { l.to_string() };
-        for w in wrap(&text, (width + 2).saturating_sub(prefix.chars().count()).max(1)) {
-            rows.push((format!("{prefix}{w}"), style));
+        let lead_w = lead.chars().count();
+        let hang = if lead.contains('▎') { lead.clone() } else { " ".repeat(lead_w) };
+        for (i, cells) in wrap_styled(&inline_md(body, base), (width + 2).saturating_sub(lead_w).max(1)).into_iter().enumerate() {
+            let prefix = if i == 0 { Span::styled(lead.clone(), lead_style) } else { Span::styled(hang.clone(), lead_style) };
+            rows.push(styled_line(vec![prefix], &cells));
         }
     }
     rows
+}
+
+/// `**bold**` and `` `code` `` within a line; markers without a partner stay
+/// as typed.
+fn inline_md(s: &str, base: Style) -> Vec<(char, Style)> {
+    let mut out = vec![];
+    let mut rest = s;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix('`')
+            && let Some(end) = r.find('`')
+        {
+            out.extend(r[..end].chars().map(|ch| (ch, base.fg(c(WARN)))));
+            rest = &r[end + 1..];
+        } else if let Some(r) = rest.strip_prefix("**")
+            && let Some(end) = r.find("**").filter(|&e| e > 0)
+        {
+            out.extend(inline_md(&r[..end], base.bold()));
+            rest = &r[end + 2..];
+        } else {
+            out.push((ch, base));
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Styled cells as one line, after `spans`, one span per run of a style.
+fn styled_line(mut spans: Vec<Span<'static>>, cells: &[(char, Style)]) -> Line<'static> {
+    for run in cells.chunk_by(|a, b| a.1 == b.1) {
+        spans.push(Span::styled(run.iter().map(|c| c.0).collect::<String>(), run[0].1));
+    }
+    Line::from(spans)
 }
 
 // -------------------------------------------------------------------- modals
@@ -1109,7 +1367,7 @@ impl Modal {
                 (opts, vals, sel, typing)
             }
         };
-        Modal { req, reply, options, values, sel, input, body_scroll: 0, opened: Instant::now() }
+        Modal { req, reply, options, values, sel, input, body_scroll: 0, body_max: Cell::new(0), opened: Instant::now() }
     }
 
     /// Some(reply) when the user has answered.
@@ -1165,7 +1423,8 @@ impl Modal {
     }
 
     /// Drawn over `area` (the main panes), so the pipeline stays visible.
-    fn draw(&self, f: &mut Frame, area: Rect) {
+    /// Returns where the body text is, the part a drag can select.
+    fn draw(&self, f: &mut Frame, area: Rect) -> Option<Rect> {
         let (title, body, color) = match &self.req {
             Request::Choose { title, body, .. } => (title.clone(), body.clone(), c(INFO)),
             Request::Confirm { title, body } => (title.clone(), body.clone(), c(INFO)),
@@ -1212,8 +1471,11 @@ impl Modal {
         }
         let parts = Layout::vertical(constraints).split(inner);
         let mut i = 0;
+        let mut body = None;
         if !body_lines.is_empty() {
             let max_scroll = body_lines.len().saturating_sub(body_h) as u16;
+            self.body_max.set(max_scroll);
+            body = Some(parts[0]);
             let scroll = self.body_scroll.min(max_scroll);
             let text: Vec<Line> = body_lines.iter().map(|l| Line::from(style_body(l))).collect();
             f.render_widget(Paragraph::new(text).scroll((scroll, 0)), parts[0]);
@@ -1251,6 +1513,7 @@ impl Modal {
                 f.render_widget(Paragraph::new(lines), parts[i]);
             }
         }
+        body
     }
 }
 
@@ -1366,38 +1629,74 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Greedy word wrap by characters; words longer than the width are split.
 fn wrap(s: &str, width: usize) -> Vec<String> {
+    let cells: Vec<(char, Style)> = s.chars().map(|ch| (ch, Style::new())).collect();
+    wrap_styled(&cells, width).into_iter().map(|l| l.into_iter().map(|c| c.0).collect()).collect()
+}
+
+/// `wrap` for characters that carry a style.
+fn wrap_styled(s: &[(char, Style)], width: usize) -> Vec<Vec<(char, Style)>> {
     if width == 0 {
         return vec![];
     }
     let mut out = vec![];
-    let mut cur = String::new();
-    let mut cur_len = 0;
-    for word in s.split(' ') {
-        let wl = word.chars().count();
-        if cur_len > 0 && cur_len + 1 + wl > width {
+    let mut cur: Vec<(char, Style)> = vec![];
+    for word in s.split(|c| c.0 == ' ') {
+        if !cur.is_empty() && cur.len() + 1 + word.len() > width {
             out.push(std::mem::take(&mut cur));
-            cur_len = 0;
         }
-        if cur_len > 0 {
-            cur.push(' ');
-            cur_len += 1;
+        if !cur.is_empty() {
+            cur.push((' ', Style::new()));
         }
-        if wl > width {
-            for c in word.chars() {
-                if cur_len == width {
+        if word.len() > width {
+            for &c in word {
+                if cur.len() == width {
                     out.push(std::mem::take(&mut cur));
-                    cur_len = 0;
                 }
                 cur.push(c);
-                cur_len += 1;
             }
         } else {
-            cur.push_str(word);
-            cur_len += wl;
+            cur.extend_from_slice(word);
         }
     }
     out.push(cur);
     out
+}
+
+/// The selected cells, as (row, first column, last column) in reading
+/// order: the anchor's row to the region's right edge, whole rows, then the
+/// cursor's row from the left edge. Anchor and cursor are ordered first, so a
+/// drag up or left selects the same as the drag the other way.
+fn selection_rows(rect: Rect, a: Position, b: Position) -> Vec<(u16, u16, u16)> {
+    let (start, end) = if (a.y, a.x) <= (b.y, b.x) { (a, b) } else { (b, a) };
+    let right = rect.right().saturating_sub(1);
+    (start.y..=end.y).map(|y| (y, if y == start.y { start.x } else { rect.x }, if y == end.y { end.x } else { right })).collect()
+}
+
+/// The text in the selected cells: one line per row, trailing spaces
+/// trimmed. A wide character fills two cells; its second cell is skipped so
+/// it isn't copied as an extra space.
+fn selection_text(buf: &Buffer, rows: &[(u16, u16, u16)]) -> String {
+    let mut lines = vec![];
+    for &(y, x0, x1) in rows {
+        let mut line = String::new();
+        let mut x = x0 as u32;
+        while x <= x1 as u32 {
+            let Some(cell) = buf.cell((x as u16, y)) else { break };
+            line.push_str(cell.symbol());
+            x += Span::raw(cell.symbol()).width().max(1) as u32;
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.join("\n")
+}
+
+/// The OSC 52 escape that asks the terminal to put `text` on the clipboard.
+fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64::engine::general_purpose::STANDARD.encode(text))
+}
+
+fn clamp(p: Position, r: Rect) -> Position {
+    Position::new(p.x.clamp(r.x, r.right().saturating_sub(1)), p.y.clamp(r.y, r.bottom().saturating_sub(1)))
 }
 
 /// The last `height` items, `back` items up from the end.
@@ -1416,6 +1715,37 @@ mod tests {
         assert_eq!(wrap("aa bb cc", 5), vec!["aa bb", "cc"]);
         assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
         assert_eq!(wrap("", 5), vec![""]);
+    }
+
+    fn markdown_text(text: &str, width: usize) -> Vec<String> {
+        markdown_rows(text, width).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn markdown_bullets_wrap_under_their_text() {
+        assert_eq!(markdown_text("- one two three four", 10), ["  • one two", "    three", "    four"]);
+        assert_eq!(markdown_text("12. alpha beta", 10), ["  12. alpha", "      beta"]);
+    }
+
+    #[test]
+    fn markdown_inline_markers_are_styled_and_hidden() {
+        let rows = markdown_rows("a **bold** and `code`", 40);
+        let spans: Vec<(&str, bool)> = rows[0].spans.iter().map(|s| (s.content.as_ref(), s.style.add_modifier.contains(Modifier::BOLD))).collect();
+        assert_eq!(spans, [("  ", false), ("a ", false), ("bold", true), (" and ", false), ("code", false)]);
+        assert_eq!(rows[0].spans[4].style.fg, Some(c(WARN)));
+    }
+
+    #[test]
+    fn markdown_unpaired_markers_stay_literal() {
+        assert_eq!(markdown_text("2 ** 3 and a ` tick", 40), ["  2 ** 3 and a ` tick"]);
+    }
+
+    #[test]
+    fn markdown_rows_fit_the_width() {
+        let text = "# Heading that is long\n> quoted words that wrap\n- **bold words** here\n```\nlet x = 1;\n```";
+        for row in markdown_text(text, 12) {
+            assert!(row.chars().count() <= 14, "{row:?}");
+        }
     }
 
     #[test]
@@ -1474,6 +1804,45 @@ mod tests {
         let m = Modal::new(Request::Question { step: "s".into(), ask }, tx);
         assert_eq!(m.options, vec!["★ c", "a", "b", "✎ Type my own answer…"]);
         assert_eq!(m.values, vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn selection_is_linear_and_the_same_both_ways() {
+        let r = Rect::new(10, 5, 20, 6);
+        let rows = selection_rows(r, Position::new(15, 6), Position::new(12, 8));
+        assert_eq!(rows, vec![(6, 15, 29), (7, 10, 29), (8, 10, 12)]);
+        assert_eq!(selection_rows(r, Position::new(12, 8), Position::new(15, 6)), rows);
+        // One row, dragged leftward.
+        assert_eq!(selection_rows(r, Position::new(20, 7), Position::new(14, 7)), vec![(7, 14, 20)]);
+    }
+
+    #[test]
+    fn selected_text_trims_rows_and_copies_wide_characters_once() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 2));
+        buf.set_string(0, 0, "│✅ done   │", Style::new());
+        buf.set_string(0, 1, "│next line │", Style::new());
+        assert_eq!(selection_text(&buf, &[(0, 1, 10), (1, 1, 5)]), "✅ done\nnext");
+    }
+
+    #[test]
+    fn osc52_carries_standard_base64_of_the_utf8() {
+        assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
+        assert_eq!(osc52("zażółć ✅"), "\x1b]52;c;emHFvMOzxYLEhyDinIU=\x07");
+    }
+
+    #[test]
+    fn mouse_capture_follows_the_config() {
+        let bytes = |on, mouse| {
+            let mut v = vec![];
+            write_modes(&mut v, on, mouse).unwrap();
+            String::from_utf8(v).unwrap()
+        };
+        let on = bytes(true, true);
+        assert!(on.contains("\x1b[>1u") && on.contains("\x1b[?1000h") && on.contains("\x1b[?1006h"), "{on:?}");
+        let off = bytes(false, true);
+        assert!(off.contains("\x1b[<1u") && off.contains("\x1b[?1000l") && off.contains("\x1b[?1006l"), "{off:?}");
+        assert_eq!(bytes(true, false), "\x1b[>1u");
+        assert_eq!(bytes(false, false), "\x1b[<1u");
     }
 }
 
@@ -1628,7 +1997,7 @@ mod render_tests {
         app.msg(Msg::Chat {
             role: "assistant".into(),
             who: "claude".into(),
-            text: "## Offset pagination\nIt's offset/limit in `src/items/api.rs`:\n```rust\nlet page = q.offset.unwrap_or(0);\n```\nCursors would need an index on `created_at`.".into(),
+            text: "## Offset pagination\nIt's offset/limit in `src/items/api.rs`:\n```rust\nlet page = q.offset.unwrap_or(0);\n```\nCursors would need:\n- an **index** on `created_at`, which costs a migration and some write overhead on every insert\n- a stable sort key\n> worth it past ~1M rows".into(),
         });
         app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: "and what would cursors cost us?".into() });
         app.msg(Msg::AgentStart { label: "chat-2".into(), agent: "claude".into() });
@@ -1640,11 +2009,11 @@ mod render_tests {
     fn renders_the_chat_view() {
         let app = chatting();
         assert_eq!(app.view, View::Chat);
-        let s = screen(&app, 120, 30);
+        let s = screen(&app, 120, 40);
         if std::env::var_os("SCARN_SHOW").is_some() {
             println!("{s}");
         }
-        for needle in ["chat · claude", "Session", "+2 sources", "/run <request>", "you  ", "how is pagination done", "Offset pagination",
+        for needle in ["chat · claude", "Session", "+2 sources", "/run <request>", "▍ you · ", "how is pagination done", "Offset pagination",
             "│ let page = q.offset.unwrap_or(0);", "claude is working", "⚙ Read migrations/0007_items.sql", "claude is answering", "Enter  send"] {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
@@ -1839,5 +2208,278 @@ mod render_tests {
         assert!(m.key(key(KeyCode::Char('3'), KeyModifiers::NONE)).is_none());
         assert_eq!(m.input.as_deref(), Some("one\n2\n3"));
         assert!(matches!(m.key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)), Some(Reply::Text(t)) if t == "one\n2\n3"));
+    }
+
+    // ------------------------------------------------------------- mouse
+
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    fn frame(app: &App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    fn reversed(buf: &Buffer) -> Vec<Position> {
+        buf.area.positions().filter(|p| buf[*p].modifier.contains(Modifier::REVERSED)).collect()
+    }
+
+    fn rect_of(app: &App, region: Region) -> Rect {
+        app.regions.borrow().iter().find(|(r, _)| *r == region).unwrap().1
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+        app.mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+    }
+
+    fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), from.0, from.1);
+        frame(app, 120, 30);
+        mouse(app, MouseEventKind::Drag(MouseButton::Left), to.0, to.1);
+        frame(app, 120, 30);
+        mouse(app, MouseEventKind::Up(MouseButton::Left), to.0, to.1);
+    }
+
+    #[test]
+    fn a_drag_selects_and_copies_only_agent_pane_text() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x + 2, r.y), (r.x + 5, r.y + 1));
+        let buf = frame(&app, 120, 30);
+        let lit = reversed(&buf);
+        assert!(!lit.is_empty());
+        assert!(lit.iter().all(|p| r.contains(*p)), "{lit:?} outside {r:?}");
+        assert_eq!(app.copied.as_deref(), Some("Bash git diff 3f2a9c1 8be01d2 -- .\n⚙ Read"));
+        let s = screen(&app, 120, 30);
+        assert!(s.lines().last().unwrap().contains("copied 2 lines"), "{s}");
+    }
+
+    #[test]
+    fn a_drag_stops_at_the_edge_of_the_pane_it_started_in() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        // Down over the tabs, then left over the sidebar.
+        drag(&mut app, (r.x, r.y + 2), (0, 25));
+        let buf = frame(&app, 120, 30);
+        assert!(reversed(&buf).iter().all(|p| r.contains(*p)));
+        let text = app.copied.clone().unwrap();
+        assert!(text.starts_with("Checking the access check") && !text.contains('│') && !text.contains("Log"), "{text:?}");
+    }
+
+    #[test]
+    fn presses_outside_the_panes_and_clicks_select_nothing() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let tabs = rect_of(&app, Region::Tabs);
+        // Header, sidebar, footer, the tab titles and a pane border.
+        for (x, y) in [(5, 0), (3, 6), (50, 29), (tabs.x + 1, tabs.y - 1), (26, 6)] {
+            drag(&mut app, (x, y), (x + 10, y + 3));
+            assert_eq!((app.selection.get(), app.copied.as_deref()), (None, None), "at {x},{y}");
+            assert!(reversed(&frame(&app, 120, 30)).is_empty());
+        }
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x, r.y), (r.x + 4, r.y));
+        assert!(app.selection.get().is_some());
+        app.copied = None;
+        drag(&mut app, (r.x + 1, r.y + 1), (r.x + 1, r.y + 1));
+        assert_eq!((app.selection.get(), app.copied.as_deref()), (None, None), "a click clears and copies nothing");
+    }
+
+    #[test]
+    fn clicks_focus_and_the_wheel_scrolls_the_pane_under_it() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let (agent, tabs) = (rect_of(&app, Region::Agent(0)), rect_of(&app, Region::Tabs));
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), tabs.x, tabs.y);
+        assert!(app.focus == Focus::Tabs);
+        let s = frame(&app, 120, 30);
+        assert_eq!(s[(tabs.x - 1, tabs.y - 2)].fg, app.accent, "the tabs get the accent border");
+        mouse(&mut app, MouseEventKind::ScrollUp, agent.x, agent.y);
+        assert!(app.focus == Focus::Tabs, "the wheel doesn't focus");
+        assert_eq!(app.agent_scroll, 3);
+        mouse(&mut app, MouseEventKind::ScrollDown, agent.x, agent.y);
+        mouse(&mut app, MouseEventKind::ScrollDown, agent.x, agent.y);
+        assert_eq!(app.agent_scroll, 0, "never past the end");
+        mouse(&mut app, MouseEventKind::ScrollUp, 3, 6);
+        assert_eq!((app.agent_scroll, app.tab_scroll), (0, 0), "the sidebar doesn't scroll");
+        // A top-reading tab: down shows later rows, up earlier.
+        app.tab = 4;
+        frame(&app, 120, 30);
+        mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
+        assert_eq!(app.tab_scroll, 3.min(app.tab_max.get()));
+        mouse(&mut app, MouseEventKind::ScrollUp, tabs.x, tabs.y);
+        assert_eq!(app.tab_scroll, 0);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), agent.x, agent.y);
+        assert!(app.focus == Focus::Agent);
+    }
+
+    #[test]
+    fn a_dialog_takes_the_mouse() {
+        let mut app = populated();
+        let (tx, _rx) = mpsc::channel();
+        let ask = Ask { question: "Which way?\nThe long one or the short one.".into(), options: vec!["long".into(), "short".into()], recommendation: None };
+        app.msg(Msg::Ask(Request::Question { step: "design".into(), ask }, tx));
+        frame(&app, 120, 30);
+        let regions: Vec<Region> = app.regions.borrow().iter().map(|r| r.0).collect();
+        assert_eq!(regions, vec![Region::Dialog]);
+        let body = rect_of(&app, Region::Dialog);
+        drag(&mut app, (body.x, body.y), (body.x + 200, body.y));
+        assert_eq!(app.copied.as_deref(), Some("Which way?"));
+        assert!(reversed(&frame(&app, 120, 30)).iter().all(|p| body.contains(*p)));
+        // Under the dialog, the tabs don't take focus.
+        app.copied = None;
+        drag(&mut app, (100, 28), (110, 28));
+        assert!(app.focus == Focus::Agent && app.copied.is_none());
+
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        app.overlay = Overlay::QuitConfirm;
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        assert!(matches!(app.overlay, Overlay::QuitConfirm) && app.copied.is_none());
+    }
+
+    #[test]
+    fn keys_wheel_and_layout_changes_clear_the_selection() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert!(app.selection.get().is_none() && reversed(&frame(&app, 120, 30)).is_empty());
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        mouse(&mut app, MouseEventKind::ScrollDown, 3, 6);
+        assert!(app.selection.get().is_none());
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        assert!(reversed(&frame(&app, 100, 30)).is_empty(), "a resize moves the pane");
+        assert!(app.selection.get().is_none());
+    }
+
+    #[test]
+    fn mouse_off_ignores_the_mouse() {
+        let mut app = App::new(DashboardConfig { mouse: false, ..Default::default() }, mpsc::channel().0);
+        app.msg(Msg::AgentStart { label: "a".into(), agent: "claude".into() });
+        app.msg(Msg::AgentLine { label: "a".into(), line: "some output".into() });
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert!(app.selection.get().is_none() && app.copied.is_none() && app.agent_scroll == 0);
+    }
+
+    #[test]
+    fn a_wide_character_in_the_proof_tab_is_copied_once() {
+        let mut app = populated();
+        app.tab = 1;
+        let buf = frame(&app, 120, 30);
+        let tabs = rect_of(&app, Region::Tabs);
+        let y = (tabs.y..tabs.bottom()).find(|&y| buf[(tabs.x, y)].symbol() == "✅").unwrap();
+        drag(&mut app, (tabs.x, y), (tabs.right() + 10, y));
+        assert_eq!(app.copied.as_deref(), Some("✅ an owner can archive an item"));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_log_chat_dialog_and_reading_tabs_within_their_ends() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let tabs = rect_of(&app, Region::Tabs);
+        // The log follows its end.
+        mouse(&mut app, MouseEventKind::ScrollUp, tabs.x, tabs.y);
+        assert_eq!(app.tab_scroll, 3);
+        for _ in 0..3 {
+            mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
+        }
+        assert_eq!(app.tab_scroll, 0);
+        // A top-reading tab stops at its last row.
+        app.tab = 1;
+        frame(&app, 120, 16);
+        let tabs = rect_of(&app, Region::Tabs);
+        let max = app.tab_max.get();
+        assert!(max > 3, "the proof tab must overflow a short screen: {max}");
+        mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
+        assert_eq!(app.tab_scroll, 3);
+        for _ in 0..20 {
+            mouse(&mut app, MouseEventKind::ScrollDown, tabs.x, tabs.y);
+        }
+        assert_eq!(app.tab_scroll, max);
+        mouse(&mut app, MouseEventKind::ScrollUp, tabs.x, tabs.y);
+        assert_eq!(app.tab_scroll, max - 3);
+
+        let mut app = chatting();
+        frame(&app, 120, 30);
+        let chat = rect_of(&app, Region::Chat);
+        mouse(&mut app, MouseEventKind::ScrollUp, chat.x, chat.y);
+        assert_eq!(app.chat_scroll, 3);
+        mouse(&mut app, MouseEventKind::ScrollDown, chat.x, chat.y);
+        mouse(&mut app, MouseEventKind::ScrollDown, chat.x, chat.y);
+        assert_eq!(app.chat_scroll, 0);
+
+        let mut app = populated();
+        let (tx, _rx) = mpsc::channel();
+        let body = (1..=40).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        app.msg(Msg::Ask(Request::Choose { title: "t".into(), body, options: vec!["a".into(), "b".into()] }, tx));
+        frame(&app, 120, 30);
+        let d = rect_of(&app, Region::Dialog);
+        let scroll = |app: &App| if let Overlay::Modal(m) = &app.overlay { (m.body_scroll, m.body_max.get()) } else { unreachable!() };
+        mouse(&mut app, MouseEventKind::ScrollDown, d.x, d.y);
+        assert_eq!(scroll(&app).0, 3);
+        let buf = frame(&app, 120, 30);
+        assert_eq!(selection_text(&buf, &[(d.y, d.x, d.right() - 1)]), "line 4", "later content at the top");
+        for _ in 0..20 {
+            mouse(&mut app, MouseEventKind::ScrollDown, d.x, d.y);
+        }
+        let (s, max) = scroll(&app);
+        assert!(max > 3 && s == max, "{s} {max}");
+        mouse(&mut app, MouseEventKind::ScrollUp, d.x, d.y);
+        assert_eq!(scroll(&app).0, max - 3);
+    }
+
+    #[test]
+    fn the_finished_box_ignores_the_mouse() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        let (tx, _rx) = mpsc::channel();
+        app.msg(Msg::Finish { outcome: "done".into(), ok: true, done: tx });
+        frame(&app, 120, 30);
+        assert!(app.regions.borrow().is_empty());
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
+        assert!(matches!(app.overlay, Overlay::Finished { .. }));
+        assert!(app.copied.is_none() && app.selection.get().is_none() && app.agent_scroll == 0);
+        assert!(reversed(&frame(&app, 120, 30)).is_empty());
+    }
+
+    #[test]
+    fn a_press_or_a_new_dialog_clears_the_selection() {
+        let mut app = populated();
+        frame(&app, 120, 30);
+        let r = rect_of(&app, Region::Agent(0));
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        assert!(!reversed(&frame(&app, 120, 30)).is_empty());
+        // A press on the sidebar.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 3, 6);
+        assert!(app.selection.get().is_none() && reversed(&frame(&app, 120, 30)).is_empty());
+        // A dialog opening takes the agent pane's region away.
+        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
+        let (tx, _rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Confirm { title: "ok?".into(), body: String::new() }, tx));
+        assert!(reversed(&frame(&app, 120, 30)).is_empty());
+        assert!(app.selection.get().is_none());
+    }
+
+    #[test]
+    fn a_click_in_the_agent_pane_moves_the_accent_border_there() {
+        let mut app = populated();
+        app.focus = Focus::Tabs;
+        frame(&app, 120, 30);
+        let (agent, tabs) = (rect_of(&app, Region::Agent(0)), rect_of(&app, Region::Tabs));
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), agent.x + 3, agent.y + 1);
+        assert!(app.focus == Focus::Agent);
+        let s = frame(&app, 120, 30);
+        assert_eq!(s[(agent.x - 1, agent.y - 1)].fg, app.accent);
+        assert_ne!(s[(tabs.x - 1, tabs.y - 2)].fg, app.accent);
     }
 }

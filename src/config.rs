@@ -301,6 +301,10 @@ pub struct DashboardConfig {
     pub accent: String,
     pub show_cost: bool,
     pub tool_calls: ToolCalls,
+    /// Capture the mouse: drag selects inside one pane and copies through
+    /// OSC 52, click focuses, the wheel scrolls. Off leaves the terminal's
+    /// own selection and wheel, for terminals without OSC 52.
+    pub mouse: bool,
 }
 
 impl Default for DashboardConfig {
@@ -312,6 +316,7 @@ impl Default for DashboardConfig {
             accent: crate::ui::theme::DEFAULT_ACCENT.into(),
             show_cost: true,
             tool_calls: ToolCalls::All,
+            mouse: true,
         }
     }
 }
@@ -606,6 +611,16 @@ mod tests {
         assert!(ui.validate().is_err());
         let typo: Result<UiConfig, _> = toml::from_str("[dashboard]\nacent = \"red\"");
         assert!(typo.is_err());
+    }
+
+    #[test]
+    fn mouse_is_on_unless_turned_off() {
+        assert!(UiConfig::default().dashboard.mouse);
+        let ui: UiConfig = toml::from_str("[dashboard]\naccent = \"cyan\"").unwrap();
+        assert!(ui.dashboard.mouse);
+        let ui: UiConfig = toml::from_str("[dashboard]\nmouse = false").unwrap();
+        assert!(!ui.dashboard.mouse);
+        assert!(toml::from_str::<UiConfig>("[dashboard]\nmouse = \"yes\"").is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::agent::{self, Invocation};
 use crate::config::{AgentConfig, Config};
 use crate::kb::{self, Hit, KnowledgeBases};
 use crate::prompt;
+use crate::report;
 use crate::state::project_dir;
 use crate::ui;
 
@@ -82,6 +83,8 @@ const HELP: &str = "\
 Commands
   /run <request>     start the workflow on it, with this conversation as context
   /resume [slug]     continue unfinished work (asks which, without a slug)
+  /list              this project's work: slug, workflow, next step (also /ls)
+  /doctor            check git, config, agents, workflows and the knowledge base
   /agent [name]      show the agents, or switch (the new one hears what it missed)
   /kb <query>        attach knowledge-base sources to your next message
   /kb on | off       search the knowledge base with every message (off by default)
@@ -333,6 +336,11 @@ impl ChatSession {
             "compact" => self.compact(arg),
             "agent" => self.switch_agent(arg),
             "kb" => self.kb_command(arg),
+            "list" | "ls" => self.system(&report::plain(&report::list(&self.root))),
+            "doctor" => match report::doctor(&self.root) {
+                Ok(r) => self.system(&report::plain(&r)),
+                Err(e) => self.system(&format!("{e:#}")),
+            },
             "run" | "resume" => {
                 if let Some(w) = shared.active() {
                     self.system(&format!("A workflow is running already ({}). Ask about it here; start another when it's done.", w.slug));

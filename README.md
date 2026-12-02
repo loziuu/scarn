@@ -31,6 +31,8 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 |---|---|
 | `/run <request>` | start the workflow. The conversation so far goes into its `state.md` ("From the chat that started this"), so steps treat what you agreed as your decisions |
 | `/resume [slug]` | continue unfinished work |
+| `/list` | this project's work, as `scarn list` shows it (also `/ls`) |
+| `/doctor` | check git, config, agents, workflows and the knowledge base, as `scarn doctor` does |
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
 | `/kb <query>` | attach knowledge-base results to your next message |
 | `/kb on` / `/kb off` | search the knowledge base for every message (off by default) |
@@ -85,14 +87,24 @@ is only one stdin, so the chat waits until the workflow ends.
   and `scarn resume` re-runs the interrupted step). In a dialog: `↑↓` and `Enter`, or
   a number. In a text field: `Enter` (multi-line: `Ctrl-S`) submits. `Ctrl-C` in a
   dialog pauses.
+
+  The mouse works inside the panes. Drag to select text: the selection stays inside
+  the pane where you started, and releasing the button copies it to the clipboard
+  (`copied N lines` shows in the footer). Click a pane to focus it, and use the wheel
+  to scroll the pane under the pointer. The copy uses the terminal's OSC 52 escape, so
+  it also works over SSH. In tmux, set `set -g set-clipboard on` first. For the
+  terminal's own selection, hold Shift (Option in iTerm2) while you drag, or set
+  `mouse = false` under `[ui.dashboard]`, for example in macOS Terminal.app, which has
+  no OSC 52.
 - **Simple** (`--ui simple`, the default when stdin or stdout isn't a terminal) prints
   line by line and reads numbered answers, so it works in scripts and CI.
   `SCARN_UI=simple` sets it permanently.
 
 Both can be configured in `[ui]` (see `scarn.example.toml`):
 - for the dashboard: the sidebar width, how much space goes to agent output versus the
-  tabs, which tab it opens on, the accent colour, whether to show the cost, and how much
-  agent activity to stream
+  tabs, which tab it opens on, the accent colour, whether to show the cost, how much
+  agent activity to stream, and whether it handles the mouse (`mouse = false` gives
+  the terminal's own selection and wheel back)
 - for the simple interface: full output, only the last lines, or none, and colours on
   or off
 
