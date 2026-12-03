@@ -1663,7 +1663,7 @@ impl App {
         for (i, (a, r)) in shown.iter().zip(areas.iter()).enumerate() {
             let title = Line::from(vec![Span::from(format!(" {} ", a.label)).bold(), Span::from("→ "), Span::from(a.agent.clone()).fg(self.accent), self.status(a)]);
             let block = pane_block("", self.focus == Focus::Agent, self.accent).title(title);
-            self.draw_lines(f, *r, block, i, &a.lines);
+            self.draw_lines(f, *r, block, i, &a.lines, true);
         }
     }
 
@@ -1678,22 +1678,16 @@ impl App {
 
     /// An agent pane's text, wrapped and following its end like the live
     /// pane; the inner area is `Region::Agent(i)`.
-    fn draw_lines(&self, f: &mut Frame, area: Rect, block: Block, i: usize, text: &[String]) {
+    fn draw_lines(&self, f: &mut Frame, area: Rect, block: Block, i: usize, text: &[String], markdown: bool) {
         let inner = block.inner(area);
         self.region(Region::Agent(i), inner);
-        let wrapped: Vec<(String, Style)> = text
-            .iter()
-            .flat_map(|l| {
-                let style = line_style(l);
-                wrap(l, inner.width as usize).into_iter().map(move |w| (w, style))
-            })
-            .collect();
+        let rows = agent_rows(text, inner.width as usize, markdown);
         let height = inner.height as usize;
-        let lines: Vec<Line> = tail(&wrapped, height, self.agent_scroll).iter().map(|(t, s)| Line::styled(t.clone(), *s)).collect();
+        let lines: Vec<Line> = tail(&rows, height, self.agent_scroll).to_vec();
         f.render_widget(Paragraph::new(lines).block(block), area);
         let focused = self.focus == Focus::Agent;
-        let top = wrapped.len().saturating_sub(height).saturating_sub(self.agent_scroll);
-        scrollbar(f, border_column(area, inner), wrapped.len(), top, if focused { self.accent } else { c(MUTED) }, focused);
+        let top = rows.len().saturating_sub(height).saturating_sub(self.agent_scroll);
+        scrollbar(f, border_column(area, inner), rows.len(), top, if focused { self.accent } else { c(MUTED) }, focused);
     }
 
     /// The pinned run: one column per run agent, titled with the row, the
@@ -1737,7 +1731,7 @@ impl App {
                 block = edge(block);
             }
             match self.source(&dir, &a.name) {
-                Source::Lines(lines) => self.draw_lines(f, *r, block, i, lines),
+                Source::Lines(lines) => self.draw_lines(f, *r, block, i, lines, !self.prompt),
                 Source::Missing(why) => {
                     self.region(Region::Agent(i), block.inner(*r));
                     f.render_widget(Paragraph::new(format!("\n  {why}").fg(c(MUTED))).block(block), *r);
@@ -2771,6 +2765,40 @@ fn scrollbar(f: &mut Frame, column: Rect, total: usize, top: usize, border: Colo
     f.render_stateful_widget(bar, column, &mut state);
 }
 
+/// Drops the two-column margin `markdown_rows` gives chat answers.
+fn unindent(mut line: Line<'static>) -> Line<'static> {
+    if let Some(first) = line.spans.first_mut()
+        && let Some(rest) = first.content.strip_prefix("  ")
+    {
+        first.content = rest.to_string().into();
+    }
+    line
+}
+
+/// An agent pane's lines as rows: tool and status lines keep their colors,
+/// the agent's own text is rendered as markdown.
+fn agent_rows(text: &[String], width: usize, markdown: bool) -> Vec<Line<'static>> {
+    let special = |l: &str| !markdown || l.starts_with(['⚙', '↳', '■']) || l.starts_with("stderr");
+    let mut rows = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        if special(&text[i]) {
+            let style = line_style(&text[i]);
+            rows.extend(wrap(&text[i], width).into_iter().map(|w| Line::styled(w, style)));
+            i += 1;
+            continue;
+        }
+        let end = text[i..].iter().position(|l| special(l)).map_or(text.len(), |p| i + p);
+        let block = &text[i..end];
+        let joined = block.iter().map(|l| strip_ansi(l)).collect::<Vec<_>>().join("\n");
+        rows.extend(markdown_rows(&joined, width).into_iter().map(unindent));
+        // `str::lines` drops trailing blank lines.
+        rows.extend(block.iter().rev().take_while(|l| l.trim().is_empty()).map(|_| Line::from("")));
+        i = end;
+    }
+    rows
+}
+
 fn line_style(l: &str) -> Style {
     if l.starts_with('⚙') {
         Style::new().fg(c(INFO))
@@ -2921,6 +2949,15 @@ mod tests {
         let spans: Vec<(&str, bool)> = rows[0].spans.iter().map(|s| (s.content.as_ref(), s.style.add_modifier.contains(Modifier::BOLD))).collect();
         assert_eq!(spans, [("  ", false), ("a ", false), ("bold", true), (" and ", false), ("code", false)]);
         assert_eq!(rows[0].spans[4].style.fg, Some(c(WARN)));
+    }
+
+    #[test]
+    fn agent_panes_render_markdown_but_keep_tool_lines() {
+        let text: Vec<String> = ["## Plan", "- **one**", "```json", "{\"a\": 1}", "```", "⚙ Bash ls"].map(String::from).to_vec();
+        let rows: Vec<String> = agent_rows(&text, 40, true).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(rows, ["Plan", "• one", "┌──", "│ {\"a\": 1}", "└──", "⚙ Bash ls"]);
+        let raw: Vec<String> = agent_rows(&text, 40, false).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(raw[0], "## Plan");
     }
 
     #[test]
