@@ -11,6 +11,7 @@ and `/run` hands that conversation to the workflow.
 
 ```sh
 cargo install --path .
+scarn init                         # write the default config to ~/.config/scarn/config.toml
 scarn                              # chat; /run <request> starts the workflow from it
 scarn chat --agent codex           # chat with a specific agent
 scarn --ui simple run "…"          # line-by-line instead of the dashboard
@@ -301,7 +302,15 @@ filters, the whole index is fair game. `top_k` and `min_score` can be set per so
 
 ## Configuration
 
-See `scarn.example.toml`. The presets for `codex` and `copilot` have not been run
+`scarn init` writes the defaults to `~/.config/scarn/config.toml`
+(`$XDG_CONFIG_HOME/scarn/config.toml` when that is set): the same text `scarn config`
+shows when there's no config file. It never overwrites: if the file exists, it stops
+with an error and leaves it as it is. The written file pins today's agent presets and
+the `[kb]` and `[limits]` tables, because a table in your config replaces the built-in
+one. Later changes to those defaults won't reach you until you edit or delete those
+tables.
+
+`scarn.example.toml` documents every key. The presets for `codex` and `copilot` have not been run
 here (those CLIs weren't installed): check their flags with `scarn doctor` and a
 first run.
 

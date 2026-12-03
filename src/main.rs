@@ -95,6 +95,8 @@ enum Cmd {
         #[arg(short = 'k', long)]
         top_k: Option<usize>,
     },
+    /// Write the default configuration to ~/.config/scarn/config.toml.
+    Init,
     /// Check git, config, agents and the knowledge base.
     Doctor,
     /// Print the effective configuration, a prompt template, a step file or a workflow file.
@@ -133,6 +135,7 @@ fn real_main() -> Result<()> {
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
         Cmd::Rename { slug, name } => rename_work(&cwd, &slug, &name.join(" ")),
         Cmd::Kb { query, top_k } => kb_search(&cwd, &query.join(" "), top_k),
+        Cmd::Init => init(),
         Cmd::Doctor => doctor(&cwd),
         Cmd::Config { prompt, step, workflow } => show_config(&cwd, prompt, step, workflow),
     }
@@ -373,6 +376,14 @@ fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result
     Ok(())
 }
 
+/// `scarn init`: only the user config, read nothing (a broken repo config
+/// doesn't stop it), never overwrite.
+fn init() -> Result<()> {
+    let path = config::init(&config::config_dir())?;
+    println!("Wrote {}. Edit it, or see scarn.example.toml for every key.", path.display());
+    Ok(())
+}
+
 fn doctor(cwd: &Path) -> Result<()> {
     print!("{}", report::doctor(cwd)?);
     Ok(())
@@ -425,5 +436,12 @@ mod tests {
         assert_eq!((text.as_str(), source), ("description: mine\nsteps: [implement]\n", defs::Source::File(mine)));
         assert!(lookup(&layers, Some("nope"), None).unwrap_err().to_string().contains("no step `nope`"));
         assert!(lookup(&layers, None, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn init_takes_no_flags() {
+        assert!(matches!(Cli::try_parse_from(["scarn", "init"]).unwrap().cmd, Some(Cmd::Init)));
+        let err = Cli::try_parse_from(["scarn", "init", "--force"]).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

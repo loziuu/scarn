@@ -8,6 +8,7 @@
 //! layer's table (unset fields take their defaults).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -469,12 +470,54 @@ fn presets() -> BTreeMap<String, AgentConfig> {
     m
 }
 
+/// `$XDG_CONFIG_HOME/scarn`, else `~/.config/scarn`. Tests ignore
+/// `$XDG_CONFIG_HOME`, so they never see the user's real config.
 pub fn config_dir() -> PathBuf {
     #[cfg(not(test))]
-    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(x).join("scarn");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    #[cfg(test)]
+    let xdg = None;
+    config_dir_from(xdg, &home())
+}
+
+/// The rule behind `config_dir`, pure. A set but empty `XDG_CONFIG_HOME`
+/// is used as is.
+pub fn config_dir_from(xdg: Option<OsString>, home: &Path) -> PathBuf {
+    match xdg {
+        Some(x) => PathBuf::from(x).join("scarn"),
+        None => home.join(".config/scarn"),
     }
-    home().join(".config/scarn")
+}
+
+/// The built-in defaults as `scarn config` prints them with no config
+/// file: what `scarn init` writes. Generated from the structs, so it
+/// can't drift from what scarn uses.
+pub fn default_toml() -> Result<String> {
+    Ok(toml::to_string_pretty(&Config::builtin())?)
+}
+
+/// `scarn init`: writes `default_toml()` to `dir/config.toml`, creating
+/// `dir` and its parents. Never overwrites: the file is opened with
+/// `create_new`, so the check and the write are one step. A write that
+/// fails halfway removes the file, so a retry isn't refused.
+pub fn init(dir: &Path) -> Result<PathBuf> {
+    use std::io::Write;
+    let text = default_toml()?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("config.toml");
+    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists; scarn init leaves it as it is. Edit it, or remove it and run scarn init again.", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    };
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(path)
 }
 
 #[cfg(not(test))]
@@ -497,8 +540,9 @@ pub fn home() -> PathBuf {
 }
 
 impl Config {
-    pub fn load(git_root: Option<&Path>) -> Result<Config> {
-        let mut cfg = Config {
+    /// The built-in defaults, before any config file.
+    pub fn builtin() -> Config {
+        Config {
             default_agent: "claude".into(),
             steps: BTreeMap::new(),
             agents: presets(),
@@ -507,17 +551,28 @@ impl Config {
             profile: None,
             ui: UiConfig::default(),
             loaded_from: vec![],
-        };
-        let mut ui = toml::Value::Table(Default::default());
+        }
+    }
+
+    /// `~/.config/scarn/config.toml`, then `<git root>/.scarn/config.toml`.
+    pub fn load(git_root: Option<&Path>) -> Result<Config> {
         let mut files = vec![config_dir().join("config.toml")];
         if let Some(root) = git_root {
             files.push(root.join(".scarn/config.toml"));
         }
+        Config::load_files(&files)
+    }
+
+    /// The built-in defaults with these files layered on, later wins.
+    /// Missing files are skipped.
+    pub fn load_files(files: &[PathBuf]) -> Result<Config> {
+        let mut cfg = Config::builtin();
+        let mut ui = toml::Value::Table(Default::default());
         for f in files {
             if !f.exists() {
                 continue;
             }
-            let text = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
+            let text = std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?;
             let fc: FileConfig = toml::from_str(&text).with_context(|| format!("parsing {}", f.display()))?;
             if let Some(a) = fc.default_agent {
                 cfg.default_agent = a;
@@ -536,7 +591,7 @@ impl Config {
             if let Some(u) = fc.ui {
                 deep_merge(&mut ui, u);
             }
-            cfg.loaded_from.push(f);
+            cfg.loaded_from.push(f.clone());
         }
         cfg.ui = ui.try_into().context("parsing [ui]")?;
         cfg.ui.validate()?;
@@ -704,5 +759,76 @@ mod tests {
         assert!(bad("url = \"http://c\"\n[sources.x]\nurl = \"http://d\"").unwrap_err().contains("each source"));
         assert!(bad("[sources.x]\nurl = \"http://d\"\nurll = 1").is_err(), "a mistyped key is refused");
         assert!(bad("[sources.x]\ntype = \"pinecone\"\nurl = \"http://d\"").is_err(), "an unknown type is refused");
+    }
+
+    #[test]
+    fn init_creates_missing_parents_and_writes_the_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("xdg/nested/scarn");
+        assert!(!tmp.path().join("xdg").exists());
+        let path = init(&dir).unwrap();
+        assert_eq!(path, dir.join("config.toml"));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written, default_toml().unwrap());
+        // What `scarn config` prints with no config file.
+        assert_eq!(default_toml().unwrap(), toml::to_string_pretty(&Config::load_files(&[]).unwrap()).unwrap());
+        assert!(written.contains("default_agent = \"claude\"") && written.contains("[agents.claude]"), "{written}");
+    }
+
+    #[test]
+    fn the_written_file_loads_and_renders_back_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = init(tmp.path()).unwrap();
+        let cfg = Config::load_files(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(cfg.loaded_from, vec![path.clone()]);
+        assert_eq!(toml::to_string_pretty(&cfg).unwrap(), std::fs::read_to_string(&path).unwrap());
+    }
+
+    #[test]
+    fn config_dir_follows_xdg_else_home() {
+        let home = Path::new("/home/someone");
+        assert_eq!(config_dir_from(Some("/x/cfg".into()), home), PathBuf::from("/x/cfg/scarn"));
+        assert_eq!(config_dir_from(None, home), PathBuf::from("/home/someone/.config/scarn"));
+        // Under test `config_dir()` ignores `$XDG_CONFIG_HOME`.
+        assert_eq!(config_dir(), config_dir_from(None, &super::home()));
+    }
+
+    #[test]
+    fn init_never_overwrites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for existing in ["default_agent = \"codex\"\n", "this is [not toml\n", ""] {
+            std::fs::write(&path, existing).unwrap();
+            let err = format!("{:#}", init(tmp.path()).unwrap_err());
+            assert!(err.contains(&path.display().to_string()) && err.contains("already exists"), "{err}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), existing);
+        }
+    }
+
+    #[test]
+    fn init_fails_when_the_dir_is_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("scarn");
+        std::fs::write(&dir, "a file, not a directory").unwrap();
+        let err = format!("{:#}", init(&dir).unwrap_err());
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(!dir.join("config.toml").exists());
+        assert_eq!(std::fs::read_to_string(&dir).unwrap(), "a file, not a directory");
+    }
+
+    #[test]
+    fn load_files_layers_later_wins_and_skips_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user.toml");
+        let repo = tmp.path().join("repo.toml");
+        std::fs::write(&user, "default_agent = \"codex\"\n[ui.dashboard]\naccent = \"red\"\nshow_cost = false\n").unwrap();
+        std::fs::write(&repo, "[ui.dashboard]\naccent = \"#ff8800\"\n").unwrap();
+        let cfg = Config::load_files(&[user.clone(), tmp.path().join("missing.toml"), repo.clone()]).unwrap();
+        assert_eq!(cfg.loaded_from, vec![user, repo.clone()]);
+        assert_eq!(cfg.default_agent, "codex");
+        assert_eq!(cfg.ui.dashboard.accent, "#ff8800");
+        assert!(!cfg.ui.dashboard.show_cost);
+        std::fs::write(&repo, "nope = 1\n").unwrap();
+        assert!(format!("{:#}", Config::load_files(std::slice::from_ref(&repo)).unwrap_err()).contains(&repo.display().to_string()));
     }
 }
