@@ -121,8 +121,9 @@ Keys (dashboard)
   Ctrl-W             switch between the chat and the workflow
   c                  in the workflow view: open the chat pane under the agent output
   Esc                close the chat pane
-  Ctrl-C             leave like /quit; while an agent answers or a workflow runs, it
-                     asks to stop them at once instead (the conversation is saved)
+  Ctrl-C             stop: the answer or workflow step in view, else the other one;
+                     press it again while stopping to go on to leaving. With nothing
+                     running, leave like /quit (the conversation is saved)
   A workflow question switches to the workflow; keys typed in the first moment after
   a dialog opens are ignored, so chat text can't answer it.";
 
@@ -283,6 +284,7 @@ impl ChatSession {
                 self.save();
             }
             Ok(_) => self.system(&format!("{} returned an empty summary; the conversation is unchanged.", self.agent)),
+            Err(e) if e.is::<agent::Stopped>() => self.system("Compacting stopped, the conversation is unchanged."),
             Err(e) => self.system(&format!("Compacting failed, the conversation is unchanged: {e:#}")),
         }
     }
@@ -638,6 +640,10 @@ impl ChatSession {
                 ui::chat_message("assistant", &self.agent, out.report.trim());
                 self.save();
             }
+            // Dropped like a failure: no turn, the kept session stays as it was.
+            Err(e) if e.is::<agent::Stopped>() => {
+                self.system(&format!("Stopped. {}'s answer was dropped; your message isn't part of the conversation.", self.agent))
+            }
             Err(e) => self.system(&format!("{} failed: {e:#}", self.agent)),
         }
         self.info();
@@ -820,6 +826,106 @@ mod tests {
         // Split, so a grep for the old key over src only finds real UI text.
         assert!(!KEYS_DASHBOARD.contains(concat!("Alt", "-Enter")), "{KEYS_DASHBOARD}");
         assert!(!help().contains(concat!("Alt", "-Enter")));
+    }
+
+    #[test]
+    fn dashboard_keys_say_ctrl_c_stops_first() {
+        assert!(KEYS_DASHBOARD.contains("Ctrl-C             stop: the answer or workflow step in view"), "{KEYS_DASHBOARD}");
+        assert!(KEYS_DASHBOARD.contains("With nothing\n                     running, leave like /quit"), "{KEYS_DASHBOARD}");
+    }
+
+    /// Keeps the chat's messages; everything else is ignored.
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[cfg(unix)]
+    impl ui::Frontend for Recorder {
+        fn step(&self, _: &str) {}
+        fn info(&self, _: &str) {}
+        fn warn(&self, _: &str) {}
+        fn panel(&self, _: &str, _: &str) {}
+        fn choose(&self, _: &str, _: &str, _: &[&str]) -> Result<usize> {
+            Ok(0)
+        }
+        fn confirm(&self, _: &str, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn input(&self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        fn multiline(&self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        fn question(&self, _: &str, _: &crate::results::Ask) -> Result<String> {
+            Ok(String::new())
+        }
+        fn agent_started(&self, _: &str, _: &str) {}
+        fn agent_line(&self, _: &str, _: &str) {}
+        fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<agent::Usage>) {}
+        fn state(&self, _: &crate::state::State) {}
+        fn finish(&self, _: &str, _: bool) {}
+        fn chat_read(&self) -> Option<String> {
+            None
+        }
+        fn chat_message(&self, role: &str, _: &str, text: &str) {
+            self.0.lock().unwrap().push((role.to_string(), text.to_string()));
+        }
+        fn chat_info(&self, _: &str, _: bool, _: usize, _: f64) {}
+        fn chat_clear(&self) {}
+        fn workflow_active(&self, _: bool) {}
+        fn side_chat(&self) -> bool {
+            true
+        }
+        fn close(&self, _: &str) {}
+    }
+
+    /// Stops the chat's run `label` as soon as it starts, like Ctrl-C.
+    #[cfg(unix)]
+    fn stop_when_running(label: &str) -> std::thread::JoinHandle<()> {
+        let label = label.to_string();
+        std::thread::spawn(move || {
+            agent::wait_running(&label);
+            agent::stop(agent::Kind::Chat);
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_answer_is_dropped_and_the_chat_goes_on() {
+        let _turn = agent::TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let shown: &'static Recorder = Box::leak(Box::default());
+        ui::set_test_frontend(shown);
+        let last = || shown.0.lock().unwrap().last().cloned().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session();
+        s.dir = dir.path().to_path_buf();
+        s.root = dir.path().to_path_buf();
+        s.agent = "sh".into();
+        s.cfg.agents.insert("sh".into(), agent::sh_agent("sleep 30"));
+        let shared = Shared { work: Mutex::new(None) };
+
+        let stopper = stop_when_running("chat-1");
+        s.say("and cursors?", &shared);
+        stopper.join().unwrap();
+        assert_eq!(last(), ("system".into(), "Stopped. sh's answer was dropped; your message isn't part of the conversation.".into()));
+        assert!(!shown.0.lock().unwrap().iter().any(|(_, t)| t.contains("failed")));
+        assert_eq!(s.turns.len(), 2, "no turn saved");
+
+        // The next message is answered as usual.
+        s.cfg.agents.insert("sh".into(), agent::sh_agent("echo offset it is"));
+        s.say("so?", &shared);
+        assert_eq!(last(), ("assistant".into(), "offset it is".into()));
+        assert_eq!(s.turns.len(), 4);
+        assert_eq!(s.turns[2].text, "so?");
+
+        // A stopped /compact leaves the conversation alone.
+        s.cfg.agents.insert("sh".into(), agent::sh_agent("sleep 30"));
+        let stopper = stop_when_running("chat-3-compact");
+        s.compact("");
+        stopper.join().unwrap();
+        assert_eq!(last(), ("system".into(), "Compacting stopped, the conversation is unchanged.".into()));
+        assert_eq!(s.turns.len(), 4);
     }
 
     #[test]

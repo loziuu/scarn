@@ -26,7 +26,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Sc
 use ratatui::Frame;
 
 use super::{Frontend, Paused, history, strip_ansi};
-use crate::agent::Usage;
+use crate::agent::{Kind, Usage, is_chat, kind};
 use crate::config::{DashboardConfig, ToolCalls};
 use crate::results::Ask;
 use crate::state::{Pos, State};
@@ -440,6 +440,12 @@ struct App {
     copied: Option<String>,
     /// A footer message, its colour and when it was set.
     notice: Option<(String, Color, Instant)>,
+    /// Stops the running agents of one kind: `agent::stop`, or a recorder
+    /// in the key tests.
+    stop: Box<dyn Fn(Kind)>,
+    /// Runs Ctrl-C asked to stop, until their `AgentEnd`: they no longer
+    /// count as running, so the next Ctrl-C goes on down the list.
+    stopping: Vec<String>,
 }
 
 impl App {
@@ -483,6 +489,8 @@ impl App {
             tab_max: Cell::new(0),
             copied: None,
             notice: None,
+            stop: Box::new(crate::agent::stop),
+            stopping: vec![],
         }
     }
 
@@ -541,6 +549,8 @@ impl App {
             // One message, so newest-first keeps the body under its title.
             Msg::Panel(title, body) => self.push_message(Level::Step, format!("{title}\n{body}")),
             Msg::AgentStart { label, agent } => {
+                // A new run under a reused name isn't being stopped.
+                self.stopping.retain(|l| *l != label);
                 self.agents.push(AgentPane { label, agent, lines: vec![], started: Instant::now(), ended: None });
                 // History stays where it is; the bottom border says what runs.
                 if self.history.is_none() {
@@ -559,6 +569,7 @@ impl App {
                 }
             }
             Msg::AgentEnd { label, secs, ok, usage } => {
+                self.stopping.retain(|l| *l != label);
                 if let Some(a) = self.agents.iter_mut().rev().find(|a| a.label == label) {
                     a.ended = Some((secs, ok));
                 }
@@ -635,6 +646,39 @@ impl App {
         self.agents.iter().rev().find(|a| is_chat(&a.label) && a.ended.is_none())
     }
 
+    /// Ctrl-C with no dialog open: stop the kind in view if it runs, else
+    /// the other kind, else leave as before.
+    fn ctrl_c(&mut self) {
+        let order = if self.view == View::Chat || self.chat_open { [Kind::Chat, Kind::Workflow] } else { [Kind::Workflow, Kind::Chat] };
+        if !order.into_iter().any(|k| self.stop_kind(k)) {
+            self.ask_quit();
+        }
+    }
+
+    /// Asks the running agents of one kind to stop; false if none runs
+    /// (runs already asked don't count).
+    fn stop_kind(&mut self, k: Kind) -> bool {
+        let running: Vec<(String, String)> = self
+            .agents
+            .iter()
+            .filter(|a| a.ended.is_none() && kind(&a.label) == k && !self.stopping.contains(&a.label))
+            .map(|a| (a.label.clone(), a.agent.clone()))
+            .collect();
+        if running.is_empty() {
+            return false;
+        }
+        (self.stop)(k);
+        // The chat names the agent answering, the workflow its runs.
+        let names: Vec<&str> = running.iter().map(|(label, agent)| if k == Kind::Chat { agent.as_str() } else { label.as_str() }).collect();
+        let text = format!("Stopping {}… Ctrl-C again to quit.", names.join(", "));
+        match k {
+            Kind::Chat => self.msg(Msg::Chat { role: "system".into(), who: "scarn".into(), text }),
+            Kind::Workflow => self.msg(Msg::Log(Level::Warn, text)),
+        }
+        self.stopping.extend(running.into_iter().map(|r| r.0));
+        true
+    }
+
     // ------------------------------------------------------------------ keys
 
     fn key(&mut self, k: KeyEvent) {
@@ -677,7 +721,7 @@ impl App {
             }
             Overlay::None => {
                 if ctrl_c {
-                    self.ask_quit();
+                    self.ctrl_c();
                     return;
                 }
                 if self.view == View::Chat || self.chat_open {
@@ -1485,14 +1529,14 @@ impl App {
             },
             Overlay::Modal(_) => &[("↑↓", "select"), ("1-9", "pick"), ("Enter", "confirm"), ("PgUp/PgDn", "scroll text"), ("Ctrl-C", "pause")],
             _ if self.view == View::Chat && self.st.is_some() => {
-                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "stop/quit")]
             }
             _ if self.view == View::Chat => {
-                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "stop/quit")]
             }
             _ if self.chat_open => &[("Enter", "send"), ("Esc", "close chat"), ("Ctrl-W", "chat view"), ("↑↓", "history"), ("PgUp PgDn", "scroll")],
             _ if self.chat_mode => {
-                &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("c", "chat"), ("Ctrl-W", "chat view"), ("q", "quit")]
+                &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("c", "chat"), ("Ctrl-W", "chat view"), ("Ctrl-C", "stop/quit"), ("q", "quit")]
             }
             _ if self.history.is_some() && self.focus == Focus::Pipeline => &[
                 ("↑↓", "step"),
@@ -1501,6 +1545,7 @@ impl App {
                 ("Esc", "live"),
                 ("PgUp PgDn", "scroll"),
                 ("f", "focus"),
+                ("Ctrl-C", "stop/quit"),
                 ("q", "quit"),
             ],
             _ if self.history.is_some() => &[
@@ -1509,10 +1554,11 @@ impl App {
                 ("Esc", "live"),
                 ("PgUp PgDn", "scroll"),
                 ("f", "focus"),
+                ("Ctrl-C", "stop/quit"),
                 ("q", "quit"),
             ],
-            _ if self.focus == Focus::Pipeline => &[("↑↓", "step"), ("Tab/←→", "tabs"), ("f", "focus"), ("PgUp PgDn", "scroll"), ("Esc", "agent"), ("q", "quit")],
-            _ => &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("End", "follow"), ("q", "quit")],
+            _ if self.focus == Focus::Pipeline => &[("↑↓", "step"), ("Tab/←→", "tabs"), ("f", "focus"), ("PgUp PgDn", "scroll"), ("Esc", "agent"), ("Ctrl-C", "stop/quit"), ("q", "quit")],
+            _ => &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("End", "follow"), ("Ctrl-C", "stop/quit"), ("q", "quit")],
         };
         let mut spans = vec![Span::from(" ")];
         for (k, d) in keys {
@@ -1652,10 +1698,6 @@ impl App {
 
 /// Chat lines wrap at this many columns so prose stays readable on wide terminals.
 const CHAT_MAX_WIDTH: usize = 100;
-
-fn is_chat(label: &str) -> bool {
-    label.starts_with("chat-")
-}
 
 /// Light markdown for answers: headings, bullet and numbered lists with
 /// hanging indents, quotes, `**bold**`, `` `code` ``, fenced code blocks and
@@ -2953,6 +2995,199 @@ mod render_tests {
         assert_eq!(app.input, "more");
         let last = app.chat.last().unwrap();
         assert_eq!((last.role.as_str(), last.text.as_str()), ("system", "claude is still answering; send this when it's done."));
+    }
+
+    // ------------------------------------------------ Ctrl-C stops first
+
+    /// Records the kinds `app` asks to stop instead of stopping agents.
+    fn record_stops(app: &mut App) -> std::rc::Rc<RefCell<Vec<Kind>>> {
+        let stops = std::rc::Rc::new(RefCell::new(vec![]));
+        let s = stops.clone();
+        app.stop = Box::new(move |k| s.borrow_mut().push(k));
+        stops
+    }
+
+    fn ctrl_c(app: &mut App) {
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    }
+
+    fn last_chat(app: &App) -> (String, String) {
+        app.chat.last().map(|e| (e.role.clone(), e.text.clone())).unwrap_or_default()
+    }
+
+    fn last_message(app: &App) -> (bool, String) {
+        app.messages.last().map(|(l, _, t)| (*l == Level::Warn, t.clone())).unwrap_or_default()
+    }
+
+    fn start(app: &mut App, label: &str, agent: &str) {
+        app.msg(Msg::AgentStart { label: label.into(), agent: agent.into() });
+    }
+
+    fn end(app: &mut App, label: &str) {
+        app.msg(Msg::AgentEnd { label: label.into(), secs: 1, ok: false, usage: None });
+    }
+
+    /// A chat session with a workflow running, shown in the workflow view.
+    fn chat_and_workflow() -> (App, Receiver<String>) {
+        let (mut app, rx) = idle_chat();
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        (app, rx)
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_chat_answer_then_goes_on_to_leaving() {
+        let (mut app, rx) = idle_chat();
+        let stops = record_stops(&mut app);
+        start(&mut app, "chat-1", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+        assert!(rx.try_recv().is_err(), "no /quit");
+        assert!(matches!(app.overlay, Overlay::None), "no quit dialog");
+        assert_eq!(last_chat(&app), ("system".into(), "Stopping claude… Ctrl-C again to quit.".into()));
+        // Again before it ended: not asked twice, on to the quit dialog.
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+        assert!(matches!(app.overlay, Overlay::QuitConfirm));
+        app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        // Once it ended, an idle chat leaves through /quit, as before.
+        end(&mut app, "chat-1");
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv().unwrap(), "/quit");
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_workflow_step_with_and_without_a_chat() {
+        // `scarn run`: no chat.
+        // Its review step is running.
+        let mut app = populated();
+        let stops = record_stops(&mut app);
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow]);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(last_message(&app), (true, "Stopping r1p2-review-pass… Ctrl-C again to quit.".into()));
+        assert!(app.notice.as_ref().is_some_and(|n| n.0.starts_with("Stopping r1p2-review-pass")), "the footer flashes it");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow], "not asked twice");
+        assert!(matches!(app.overlay, Overlay::QuitConfirm));
+
+        // A workflow started from the chat, shown in the workflow view.
+        let (mut app, rx) = chat_and_workflow();
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow]);
+        assert_eq!(last_message(&app), (true, "Stopping r1p2-implement… Ctrl-C again to quit.".into()));
+        assert!(matches!(app.overlay, Overlay::None) && rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn with_both_running_ctrl_c_stops_the_one_in_view_first() {
+        // The chat view.
+        let (mut app, _rx) = chat_and_workflow();
+        app.view = View::Chat;
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        start(&mut app, "chat-1", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+        // Pressed again while the chat stops: the workflow next, then leaving.
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat, Kind::Workflow]);
+        assert!(matches!(app.overlay, Overlay::None));
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat, Kind::Workflow]);
+        assert!(matches!(app.overlay, Overlay::QuitConfirm));
+
+        // The workflow view.
+        let (mut app, _rx) = chat_and_workflow();
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        start(&mut app, "chat-1", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow]);
+
+        // The chat pane open under the workflow.
+        let (mut app, _rx) = chat_and_workflow();
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        start(&mut app, "chat-1", "claude");
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_other_kind_when_the_one_in_view_is_idle() {
+        // The chat view, idle; the workflow runs.
+        let (mut app, rx) = chat_and_workflow();
+        app.view = View::Chat;
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow]);
+        assert!(matches!(app.overlay, Overlay::None) && rx.try_recv().is_err());
+        assert_eq!(last_message(&app), (true, "Stopping r1p2-implement… Ctrl-C again to quit.".into()));
+
+        // The workflow view, its step ended; the chat answers.
+        let (mut app, rx) = chat_and_workflow();
+        let stops = record_stops(&mut app);
+        start(&mut app, "r1p2-implement", "claude");
+        end(&mut app, "r1p2-implement");
+        start(&mut app, "chat-1", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Chat]);
+        assert!(matches!(app.overlay, Overlay::None) && rx.try_recv().is_err());
+        assert_eq!(last_chat(&app), ("system".into(), "Stopping claude… Ctrl-C again to quit.".into()));
+    }
+
+    #[test]
+    fn ctrl_c_with_nothing_running_leaves() {
+        let (mut app, rx) = idle_chat();
+        let stops = record_stops(&mut app);
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv().unwrap(), "/quit");
+        assert!(stops.borrow().is_empty());
+
+        let (mut app, rx) = chat_and_workflow();
+        let stops = record_stops(&mut app);
+        ctrl_c(&mut app);
+        assert!(matches!(app.overlay, Overlay::QuitConfirm));
+        assert!(stops.borrow().is_empty() && rx.try_recv().is_err());
+
+        // `q` still opens the quit dialog, even with a step running.
+        // Its review step is running.
+        let mut app = populated();
+        let stops = record_stops(&mut app);
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(app.overlay, Overlay::QuitConfirm));
+        assert!(stops.borrow().is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_in_a_dialog_still_pauses() {
+        // Its review step is running.
+        let mut app = populated();
+        let stops = record_stops(&mut app);
+        let (tx, rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Confirm { title: "Design: approve?".into(), body: String::new() }, tx));
+        ctrl_c(&mut app);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Quit)));
+        assert!(stops.borrow().is_empty());
+    }
+
+    #[test]
+    fn footers_and_help_say_ctrl_c_stops() {
+        let (app, _rx) = idle_chat();
+        assert!(screen(&app, 160, 30).contains("Ctrl-C  stop/quit"), "chat footer\n{}", screen(&app, 160, 30));
+        let app = populated();
+        let s = screen(&app, 200, 30);
+        assert!(s.contains("Ctrl-C  stop/quit") && s.contains("q  quit"), "workflow footer\n{s}");
+        let (app, _rx) = chat_and_workflow();
+        let s = screen(&app, 200, 30);
+        assert!(s.contains("Ctrl-C  stop/quit"), "workflow footer in a chat session\n{s}");
     }
 
     #[test]

@@ -74,13 +74,93 @@ impl std::fmt::Display for NoSession {
     }
 }
 
-/// Agent processes running now, so quitting can stop them.
-static CHILDREN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The run was stopped by the user (`stop`), whatever the agent did then.
+/// Only scarn knows it asked: agents exit with all sorts of statuses on a
+/// signal, so a stop can't be told apart from a failure afterwards.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("stopped by the user")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Which side of scarn started a run: the chat (`chat-N`, `chat-N-compact`)
+/// or the workflow (every other label). `Ctrl-C` stops one and leaves the
+/// other running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Chat,
+    Workflow,
+}
+
+pub fn kind(label: &str) -> Kind {
+    if is_chat(label) { Kind::Chat } else { Kind::Workflow }
+}
+
+pub fn is_chat(label: &str) -> bool {
+    label.starts_with("chat-")
+}
+
+/// Agent processes running now with their labels, so quitting or `Ctrl-C`
+/// can stop them, and the ones asked to stop, so their run says `Stopped`.
+struct Registry {
+    running: Vec<(u32, String)>,
+    stopped: Vec<u32>,
+}
+
+static CHILDREN: Mutex<Registry> = Mutex::new(Registry { running: Vec::new(), stopped: Vec::new() });
 
 pub fn kill_all() {
-    for pid in CHILDREN.lock().map(|v| v.clone()).unwrap_or_default() {
-        let _ = stop_command(pid, cfg!(windows)).status();
+    let pids: Vec<u32> = CHILDREN.lock().map(|r| r.running.iter().map(|(p, _)| *p).collect()).unwrap_or_default();
+    for pid in pids {
+        stop_tree(pid);
     }
+}
+
+/// Stops every running agent of one kind; their `run_full` returns
+/// `Stopped`. Held under the registry's lock, so a run that already ended
+/// (and left the registry) is never signalled.
+pub fn stop(kind: Kind) {
+    let Ok(mut r) = CHILDREN.lock() else { return };
+    let pids: Vec<u32> = r.running.iter().filter(|(_, l)| self::kind(l) == kind).map(|(p, _)| *p).collect();
+    for pid in pids {
+        if !r.stopped.contains(&pid) {
+            r.stopped.push(pid);
+        }
+        stop_tree(pid);
+    }
+}
+
+/// Ends the agent and its children (Bash tools, `cargo test`): a child
+/// left alive would hold the agent's stdout open, and `run_full` would wait
+/// for it. Failures are ignored; the process may be gone already.
+fn stop_tree(pid: u32) {
+    let mut cmd = stop_command(pid, cfg!(windows));
+    // `taskkill /T` ends the tree itself.
+    if !cfg!(windows) {
+        cmd.args(descendants(pid).iter().map(u32::to_string));
+    }
+    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Every process under `pid` right now, children first found first.
+fn descendants(pid: u32) -> Vec<u32> {
+    let mut found = vec![];
+    let mut next = vec![pid];
+    while let Some(p) = next.pop() {
+        let Ok(out) = Command::new("pgrep").args(["-P", &p.to_string()]).stderr(Stdio::null()).output() else { break };
+        for c in String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+            if !found.contains(&c) {
+                found.push(c);
+                next.push(c);
+            }
+        }
+    }
+    found
 }
 
 /// The command that stops one agent. Windows has no `kill`: `taskkill /T`
@@ -139,7 +219,7 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         }
     };
     let pid = child.id();
-    CHILDREN.lock().unwrap().push(pid);
+    CHILDREN.lock().unwrap().running.push((pid, inv.label.to_string()));
 
     let writer = child.stdin.take().map(|mut stdin| {
         let p = inv.prompt.to_string();
@@ -175,7 +255,13 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         }
     }
     let status = child.wait()?;
-    CHILDREN.lock().unwrap().retain(|p| *p != pid);
+    let stopped = {
+        let mut r = CHILDREN.lock().unwrap();
+        r.running.retain(|(p, _)| *p != pid);
+        let was = r.stopped.contains(&pid);
+        r.stopped.retain(|p| *p != pid);
+        was
+    };
     if let Some(w) = writer {
         let _ = w.join();
     }
@@ -192,8 +278,13 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     if !err.is_empty() {
         std::fs::write(inv.out_file.with_extension("stderr.log"), &err)?;
     }
-    let ok = status.success() && !stream.is_error;
+    // A run that finished as the user pressed Ctrl-C still counts as
+    // stopped: they asked, and both callers drop it safely.
+    let ok = status.success() && !stream.is_error && !stopped;
     ui::agent_finished(inv.label, started.elapsed().as_secs(), ok, stream.usage);
+    if stopped {
+        return Err(Stopped.into());
+    }
     if !ok {
         let tail: Vec<&str> = err.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
         let why = if stream.is_error { format!("the agent reported an error: {}", stream.errors()) } else { tail.join("\n") };
@@ -364,9 +455,136 @@ pub fn available(agent: &AgentConfig) -> bool {
         .unwrap_or(false)
 }
 
+/// `stop` reaches every run of a kind in the process, so tests that start
+/// real agents and stop them take turns.
+#[cfg(test)]
+pub static TEST_AGENTS: Mutex<()> = Mutex::new(());
+
+/// A shell command as an agent (tests only).
+#[cfg(all(test, unix))]
+pub fn sh_agent(script: &str) -> AgentConfig {
+    AgentConfig {
+        command: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        readonly_args: None,
+        prompt_via: PromptVia::Arg,
+        output: OutputFormat::Text,
+        resume: None,
+        chat_args: vec![],
+        capabilities: vec![],
+        env: Default::default(),
+    }
+}
+
+/// The pid of the running agent labelled `label`, once it has started.
+#[cfg(test)]
+pub fn wait_running(label: &str) -> u32 {
+    let until = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some((p, _)) = CHILDREN.lock().unwrap().running.iter().find(|(_, l)| l == label) {
+            return *p;
+        }
+        assert!(Instant::now() < until, "{label} never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Runs `script` as the agent `label` on its own thread.
+    fn start(dir: &Path, label: &str, script: &str) -> std::thread::JoinHandle<Result<RunOutput>> {
+        let (dir, label, agent) = (dir.to_path_buf(), label.to_string(), sh_agent(script));
+        std::thread::spawn(move || {
+            run_full(&Invocation {
+                agent_name: "sh",
+                agent: &agent,
+                prompt: "hi",
+                prompt_file: &dir.join(format!("{label}.prompt.md")),
+                out_file: &dir.join(format!("{label}.md")),
+                cwd: &dir,
+                readonly: false,
+                label: &label,
+                extra_args: &[],
+            })
+        })
+    }
+
+    fn alive(pid: u32) -> bool {
+        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    /// Waits for the run, failing the test if it takes longer than `secs`.
+    fn ended(h: std::thread::JoinHandle<Result<RunOutput>>, secs: u64) -> Result<RunOutput> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while !h.is_finished() {
+            assert!(Instant::now() < until, "the stopped run didn't end within {secs}s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.join().unwrap()
+    }
+
+    #[test]
+    fn a_stopped_run_ends_with_stopped() {
+        let _turn = TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // Exits 0 on SIGTERM: still a stop, not an answer.
+        let h = start(dir.path(), "chat-1", "trap 'exit 0' TERM; echo partial; sleep 30 & wait");
+        wait_running("chat-1");
+        stop(Kind::Chat);
+        let e = ended(h, 5).err().expect("a stopped run is an error");
+        assert!(e.is::<Stopped>(), "{e:#}");
+        assert_eq!(e.to_string(), "stopped by the user");
+        assert!(CHILDREN.lock().unwrap().stopped.is_empty(), "the stop mark is cleared with the run");
+    }
+
+    #[test]
+    fn stopping_one_kind_leaves_the_other_running() {
+        let _turn = TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let chat = start(dir.path(), "chat-2", "sleep 30");
+        let step = start(dir.path(), "r1p0-implement", "sleep 30");
+        wait_running("chat-2");
+        let pid = wait_running("r1p0-implement");
+        stop(Kind::Chat);
+        assert!(ended(chat, 5).err().is_some_and(|e| e.is::<Stopped>()));
+        assert_eq!(wait_running("r1p0-implement"), pid, "the workflow's run is still registered");
+        assert!(alive(pid), "the workflow's agent is still running");
+        stop(Kind::Workflow);
+        assert!(ended(step, 5).err().is_some_and(|e| e.is::<Stopped>()));
+    }
+
+    #[test]
+    fn stopping_ends_the_agents_children_too() {
+        let _turn = TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        // The background sleep holds stdout: with only `sh` killed, the run
+        // would wait the full minute for it.
+        let h = start(dir.path(), "r1p0-test", "sleep 60 & sleep 60");
+        let pid = wait_running("r1p0-test");
+        let until = Instant::now() + Duration::from_secs(5);
+        while descendants(pid).is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop(Kind::Workflow);
+        assert!(ended(h, 5).err().is_some_and(|e| e.is::<Stopped>()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_tell_chat_runs_from_workflow_runs() {
+        assert_eq!(kind("chat-3"), Kind::Chat);
+        assert_eq!(kind("chat-3-compact"), Kind::Chat);
+        for l in ["r1p0-profile", "r1p0-triage", "r1p2-review-final", "r1p2-test-final"] {
+            assert_eq!(kind(l), Kind::Workflow, "{l}");
+        }
+    }
 
     fn words(cmd: &Command) -> Vec<String> {
         std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy().into_owned()).collect()

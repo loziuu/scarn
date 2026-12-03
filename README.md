@@ -41,7 +41,7 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 | `/kb on` / `/kb off` | search the knowledge base for every message (off by default) |
 | `/compact [focus]` | the agent summarizes the conversation and the summary replaces it, so every agent starts a new session from it. `focus` names what to keep most. The full transcript is kept on disk |
 | `/clear` (or `/new`) | clear the window and forget the conversation. The next message starts fresh, in a new chat directory |
-| `/help`, `/quit` | `/quit` (or Ctrl-C in the dashboard) asks whether to save the conversation, discard it, or stay |
+| `/help`, `/quit` | `/quit` (or Ctrl-C in the dashboard when nothing runs) asks whether to save the conversation, discard it, or stay |
 
 Agents with a `resume` setting keep their own session between messages. For Claude
 that's `--resume {session_id}`, so each turn sends only the new message. Agents
@@ -93,6 +93,11 @@ is only one stdin, so the chat waits until the workflow ends.
   visible. Keys: `Tab`/`←→` or `1`–`4` switch tabs, `f` moves focus (agent output →
   tabs → pipeline), `↑↓ PgUp PgDn` scroll, `End` follows the output again, and `q`
   quits (it stops the running agent, and `scarn resume` re-runs the interrupted step).
+  `Ctrl-C` stops what's running first: the chat's answer or the workflow's step,
+  whichever is in view, else the other one. A stopped answer is dropped and the chat
+  goes on; a stopped step pauses the workflow, and `/resume` or `scarn resume` runs it
+  again. Pressed again while stopping, or with nothing running, `Ctrl-C` leaves like
+  `q` (or `/quit` in an idle chat).
   In a dialog: `↑↓` and `Enter`, or a number. In a text field: `Enter` (multi-line:
   `Ctrl-S`) submits. `Ctrl-C` in a dialog pauses.
 

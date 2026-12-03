@@ -29,6 +29,9 @@ struct Script {
     runs: Mutex<Vec<(String, Vec<String>, String)>>,
     /// The next resumed run finds its session gone.
     lose_session: Mutex<bool>,
+    /// Runs the user stops with Ctrl-C: `step:mode` (or `step`) and which
+    /// of its runs, from 0.
+    stop: Mutex<Vec<(String, usize)>>,
 }
 
 impl Script {
@@ -201,6 +204,10 @@ impl H {
             };
             if !p.extra_args.is_empty() && std::mem::take(&mut *script.lose_session.lock().unwrap()) {
                 return Err(anyhow::anyhow!("No conversation found").context(NoSession));
+            }
+            let nth = script.runs.lock().unwrap().iter().filter(|r| r.0 == key).count() - 1;
+            if script.stop.lock().unwrap().iter().any(|(k, n)| (*k == key || *k == p.step) && *n == nth) {
+                return Err(agent::Stopped.into());
             }
             script.prompts.lock().unwrap().insert(key.clone(), (p.prompt.clone(), p.agent_name.clone()));
             let mut outs = script.outputs.lock().unwrap();
@@ -808,6 +815,42 @@ fn a_new_round_starts_implement_fresh() {
     e.run().unwrap();
     assert_eq!(e.st.round, 2);
     assert_eq!(h.resumed("implement"), vec![Vec::<String>::new(), vec![]], "round 2's implement didn't resume round 1's");
+}
+
+// ---------------------------------------------------- Ctrl-C stops a run
+
+#[test]
+fn a_stopped_step_pauses_and_resume_runs_it_again() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"})).out("test:area", json!({"code_failures": ["t1 fails"]}));
+    // Pass 2's implement, which resumes pass 1's session, is stopped.
+    h.script.stop.lock().unwrap().push(("implement".into(), 1));
+    let mut e = h.engine_with(h.resuming_cfg(), h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    assert_eq!(h.seq(), with_head(&["implement", "test:area", "implement"], vec![]), "no \"The agent failed\" dialog");
+    assert!(e.st.log.iter().any(|l| l.ends_with("implement stopped by the user: paused")), "{:?}", e.st.log);
+    assert!(!e.st.sessions.contains_key("implement"), "the stopped run's session is dropped");
+    assert_eq!(e.st.at, Pos::Entry(0), "still at implement");
+    assert_eq!(State::load(&e.st.dir()).unwrap().at, Pos::Entry(0), "saved there");
+    // Resuming runs implement again, in a fresh session.
+    let mut e = h.engine_with(h.resuming_cfg(), e.st.clone());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    assert_eq!(h.seq()[0], "implement");
+    assert_eq!(h.resumed("implement").last(), Some(&vec![]));
+}
+
+#[test]
+fn a_stopped_final_check_pauses_without_running_either_again() {
+    for stopped in ["test:final", "review:final"] {
+        let h = H::new();
+        h.out("triage", json!({"workflow": "small"}));
+        h.script.stop.lock().unwrap().push((stopped.into(), 0));
+        let mut e = h.engine(h.state());
+        assert!(matches!(e.run().unwrap(), Outcome::Paused), "{stopped}");
+        assert_eq!(h.seq(), with_head(&["implement", "test:area", "review:pass", "final"], vec![]), "{stopped}");
+        assert!(e.st.log.iter().any(|l| l.ends_with("final check stopped by the user: paused")), "{stopped}: {:?}", e.st.log);
+        assert_eq!(e.st.at, Pos::Final, "{stopped}");
+    }
 }
 
 // ---------------------------------------------------- the run index

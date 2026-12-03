@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::agent::{self, Invocation, NoSession, RunOutput};
+use crate::agent::{self, Invocation, NoSession, RunOutput, Stopped};
 use crate::config::{AgentConfig, Config};
 use crate::git;
 use crate::kb::{self, KnowledgeBases};
@@ -657,6 +657,12 @@ impl Engine {
                     if let Some(key) = &req.session {
                         self.st.sessions.remove(key);
                     }
+                    // The user pressed Ctrl-C: pause at once, the cursor stays,
+                    // and resuming runs this step again.
+                    if e.is::<Stopped>() {
+                        self.log(format!("{} stopped by the user: paused", req.step));
+                        return pause();
+                    }
                     ui::warn(&format!("{} failed", p.name));
                     let body = format!("{e:#}\n\nPrompt: {}\nOutput: {}", p.prompt_file.display(), p.report.display());
                     match ui::choose_in("The agent failed", &body, &["Run it again", "Pause"])? {
@@ -1207,6 +1213,13 @@ impl Engine {
             let r = review.as_ref().map(|p| sc.spawn(|| self.execute(p)));
             (t.map(|h| h.join().expect("test thread")), r.map(|h| h.join().expect("review thread")))
         });
+        // Ctrl-C stops both (they're both workflow runs): pause, don't run
+        // either again on its own.
+        let stopped = |o: &Option<Result<RunOutput>>| matches!(o, Some(Err(e)) if e.is::<Stopped>());
+        if stopped(&t_out) || stopped(&r_out) {
+            self.log("final check stopped by the user: paused");
+            return pause();
+        }
 
         // Anything that failed, didn't parse or has questions runs again on
         // its own, where the usual retry and ask handling applies.
