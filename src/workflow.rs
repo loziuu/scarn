@@ -22,6 +22,7 @@ use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
 use crate::results::*;
 use crate::state::{Held, Pos, ProofLine, RunAgent, Session, State, StepRun, project_dir};
+use crate::thread::{self, Card, CardKind, Closed, How, Message, Round, RoundKind, Settled, Thread, ThreadEvent, Who};
 use crate::ui::{self, Paused};
 use defs::{Contract, Entry, Layers, OnMax, Workflow};
 
@@ -53,6 +54,19 @@ pub struct Engine {
     runner: Box<Runner>,
     /// The last step run's summary and report, for a generic gate.
     last: Option<(String, PathBuf)>,
+    /// The work's questions and gates (`docs/workflow-thread.md`), saved to
+    /// `thread.json`; loaded when `run` starts.
+    thread: Thread,
+}
+
+/// How the user settled a single-card round (`Engine::decide`).
+struct Answer {
+    pick: usize,
+    /// The picked option's text, or the user's own words. When the words
+    /// came from the discussion, only what the user said: for Decisions.
+    text: String,
+    /// What the step gets: `text`, or the discussion's transcript.
+    feedback: String,
 }
 
 /// One step run, before it runs.
@@ -150,7 +164,7 @@ impl Engine {
 
     fn with(cfg: Config, st: State, layers: Layers, runner: Box<Runner>) -> Engine {
         let kb = KnowledgeBases::from_config(&cfg.kb);
-        Engine { cfg, st, kb, layers, runner, last: None }
+        Engine { cfg, st, kb, layers, runner, last: None, thread: Thread::default() }
     }
 
     fn root(&self) -> &Path {
@@ -175,6 +189,7 @@ impl Engine {
     }
 
     pub fn run(&mut self) -> Result<Outcome> {
+        self.load_thread();
         ui::state(&self.st);
         loop {
             if self.st.at == Pos::Done {
@@ -288,15 +303,17 @@ impl Engine {
             }
             None => line!(b, "Nothing ran this time (skipped)."),
         }
-        match ui::choose_in(&format!("{}: approve?", e.id), &b, &["Approve", "Give feedback and run again", "Pause"])? {
+        let card = Card::choose(&format!("{}: approve?", e.id), &b, &["Approve", "Give feedback and run again", "Pause"], &[(1, "What should change?")]);
+        let report = self.last.as_ref().map(|l| l.1.clone());
+        let a = self.decide(&e.id, card, report)?;
+        match a.pick {
             0 => {
                 self.log(format!("{} approved", e.id));
                 Ok(None)
             }
             1 => {
-                let f = ui::multiline("What should change?")?;
-                self.st.decisions.push(format!("{} feedback: {f}", e.id));
-                Ok(Some(format!("The user's feedback on your previous run: {f}")))
+                self.st.decisions.push(format!("{} feedback: {}", e.id, a.text));
+                Ok(Some(format!("The user's feedback on your previous run: {}", a.feedback)))
             }
             _ => pause(),
         }
@@ -314,7 +331,7 @@ impl Engine {
         for p in &self.st.pending {
             line!(b, "  - {p}");
         }
-        match ui::choose_in(&format!("{} failed", e.id), &b, &["Run it again", "Go on anyway", "Pause"])? {
+        match self.decide(&e.id, Card::choose(&format!("{} failed", e.id), &b, &["Run it again", "Go on anyway", "Pause"], &[]), None)?.pick {
             0 => Ok(again),
             1 => {
                 self.went_on(&format!("{} failed", e.id));
@@ -390,7 +407,7 @@ impl Engine {
         opts.extend(gated.iter().map(|(_, id)| format!("Back to {id}")));
         opts.push("Pause".into());
         let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-        let c = ui::choose_in(&format!("{} → {}: limit reached", f.id, to.id), &b, &refs)?;
+        let c = self.decide(&f.id, Card::choose(&format!("{} → {}: limit reached", f.id, to.id), &b, &refs, &[]), None)?.pick;
         match c {
             0 => {
                 *self.st.loop_allowance.entry(key.clone()).or_default() += f.max;
@@ -429,7 +446,9 @@ impl Engine {
         opts.push("Carry on as is".into());
         opts.push("Pause".into());
         let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-        let c = ui::choose_in("Bigger than its route", why, &refs)?;
+        let step = self.st.row_key(self.st.at);
+        let report = self.last.as_ref().map(|l| l.1.clone());
+        let c = self.decide(&step, Card::choose("Bigger than its route", why, &refs, &[]), report)?.pick;
         if c < others.len() {
             let w = others[c].clone();
             self.st.decisions.push(format!("Escalated to {}: {why}", w.name));
@@ -636,6 +655,16 @@ impl Engine {
     /// asking the user whatever the agent couldn't decide.
     fn invoke<T: DeserializeOwned + Serialize + HasCommon>(&mut self, mut req: Req) -> Result<(T, PathBuf)> {
         let mut ask_rounds = 0;
+        // Questions this step asked before scarn stopped (T8): settle them
+        // first, with what was said kept, instead of running the step to
+        // ask them again.
+        let row = self.st.row_key(self.st.at);
+        if self.thread.open().is_some_and(|r| r.kind == RoundKind::Asks && r.step == req.step && r.row == row) {
+            ask_rounds = 1;
+            let answers = self.finish_asks()?;
+            req.feedback.extend(answers);
+            self.save()?;
+        }
         loop {
             let p = self.prepare(&req)?;
             ui::step(&format!(
@@ -665,7 +694,7 @@ impl Engine {
                     }
                     ui::warn(&format!("{} failed", p.name));
                     let body = format!("{e:#}\n\nPrompt: {}\nOutput: {}", p.prompt_file.display(), p.report.display());
-                    match ui::choose_in("The agent failed", &body, &["Run it again", "Pause"])? {
+                    match self.decide(&req.step, Card::choose("The agent failed", &body, &["Run it again", "Pause"], &[]), Some(p.report.clone()))?.pick {
                         0 => continue,
                         _ => return pause(),
                     }
@@ -676,7 +705,7 @@ impl Engine {
                 Err(e) => {
                     ui::warn(&format!("{}: {e:#}", p.name));
                     let body = format!("{e:#}\n\nThe agent's report is in {}", p.report.display());
-                    match ui::choose_in("Couldn't read the step's result", &body, &["Run it again", "Pause"])? {
+                    match self.decide(&req.step, Card::choose("Couldn't read the step's result", &body, &["Run it again", "Pause"], &[]), Some(p.report.clone()))?.pick {
                         0 => continue,
                         _ => return pause(),
                     }
@@ -685,7 +714,7 @@ impl Engine {
             let asks = t.common().asks.clone();
             if !asks.is_empty() && ask_rounds < self.cfg.limits.ask_rounds {
                 ask_rounds += 1;
-                let answers = self.ask_user(&req.step, &asks)?;
+                let answers = self.ask_user(&req.step, &asks, &p.report)?;
                 req.feedback.extend(answers);
                 self.save()?;
                 continue;
@@ -698,15 +727,246 @@ impl Engine {
         }
     }
 
-    fn ask_user(&mut self, step: &str, asks: &[Ask]) -> Result<Vec<String>> {
+    /// A step's questions, all at once as one round of cards (T5).
+    fn ask_user(&mut self, step: &str, asks: &[Ask], report: &Path) -> Result<Vec<String>> {
+        let cards = asks.iter().map(|a| Card::ask(step, a)).collect();
+        self.open_round(step, RoundKind::Asks, cards, Some(report.to_path_buf()));
+        self.finish_asks()
+    }
+
+    /// Settles the open ask round and closes it: one Decision per card
+    /// (the answer's text), and the step's feedback, with the discussion's
+    /// transcript once if there was any.
+    fn finish_asks(&mut self) -> Result<Vec<String>> {
+        self.settle_round()?;
+        let r = self.thread.open_mut().context("no open ask round")?;
+        let mut lines = vec![];
+        for c in &r.cards {
+            let q = match &c.kind {
+                CardKind::Ask(a) => a.question.clone(),
+                _ => c.body.clone(),
+            };
+            lines.push(format!("{q} → {}", c.settled.as_ref().map(|s| s.text.as_str()).unwrap_or_default()));
+        }
+        let talked = r.discussed().then(|| r.transcript(thread::TRANSCRIPT_MAX));
+        r.closed = Some(Closed::Settled);
+        let id = r.id.clone();
+        self.st.sessions.remove(&format!("discuss:{id}"));
         let mut answers = vec![];
-        for a in asks {
-            let answer = ui::question(step, a)?;
-            let line = format!("{} → {}", a.question, answer);
+        for line in lines {
             self.st.decisions.push(line.clone());
             answers.push(format!("The user decided: {line}"));
         }
+        if let Some(t) = talked {
+            answers.push(format!("The user talked these questions through before deciding:\n{t}"));
+        }
+        self.save_thread();
         Ok(answers)
+    }
+
+    // -------------------------------------------------------------- thread
+
+    /// Loads `thread.json` and shows it. An open ask round of the step at
+    /// the cursor stays open for `invoke` to offer again; any other open
+    /// round belongs to a result that wasn't kept, so it's closed (T8).
+    fn load_thread(&mut self) {
+        let (mut t, warning) = Thread::load(&self.st.dir());
+        if let Some(w) = warning {
+            ui::warn(&w);
+        }
+        let row = self.st.row_key(self.st.at);
+        let (round, pass, held) = (self.st.round, self.st.build_pass, self.st.held.is_some());
+        let mut changed = false;
+        for r in t.rounds.iter_mut().filter(|r| r.is_open()) {
+            if r.kind == RoundKind::Asks && !held && r.row == row && r.round == round && r.pass == pass {
+                continue;
+            }
+            r.closed = Some(Closed::Interrupted);
+            r.note("scarn stopped here; this is asked again");
+            changed = true;
+        }
+        self.thread = t;
+        if changed {
+            self.save_thread();
+        } else {
+            ui::thread(&self.thread);
+        }
+    }
+
+    /// Writes the thread and shows it. A write error doesn't stop the work.
+    fn save_thread(&self) {
+        if let Err(e) = self.thread.save(&self.st.dir()) {
+            ui::warn(&format!("couldn't save the workflow thread: {e:#}"));
+        }
+        ui::thread(&self.thread);
+    }
+
+    fn open_round(&mut self, step: &str, kind: RoundKind, mut cards: Vec<Card>, report: Option<PathBuf>) {
+        for (i, c) in cards.iter_mut().enumerate() {
+            c.n = i + 1;
+        }
+        let rp = format!("r{}p{}", self.st.round, self.st.build_pass);
+        let id = self.thread.next_id(&rp, step);
+        self.thread.rounds.push(Round {
+            id,
+            step: step.into(),
+            row: self.st.row_key(self.st.at),
+            round: self.st.round,
+            pass: self.st.build_pass,
+            kind,
+            opened: thread::now(),
+            report,
+            cards,
+            messages: vec![],
+            closed: None,
+        });
+        self.save_thread();
+    }
+
+    /// One card the engine needs answered, as a round of its own: a gate or
+    /// another choice. An option marked `Pause` pauses.
+    fn decide(&mut self, step: &str, card: Card, report: Option<PathBuf>) -> Result<Answer> {
+        self.open_round(step, RoundKind::Choice, vec![card], report);
+        self.settle_round()?;
+        let r = self.thread.open_mut().context("no open round")?;
+        let s = r.cards[0].settled.clone().unwrap_or_default();
+        let feedback = if s.how == How::Discussion {
+            format!("The user talked it through before deciding:\n{}", r.transcript(thread::TRANSCRIPT_MAX))
+        } else {
+            s.text.clone()
+        };
+        r.closed = Some(Closed::Settled);
+        let id = r.id.clone();
+        self.st.sessions.remove(&format!("discuss:{id}"));
+        self.save_thread();
+        Ok(Answer { pick: s.pick.unwrap_or(0), text: s.text, feedback })
+    }
+
+    /// Waits until every card of the open round is settled: the user's
+    /// messages go to the discussion agent in between. Events for another
+    /// round, an unknown or settled card or a missing option are dropped.
+    fn settle_round(&mut self) -> Result<()> {
+        loop {
+            let r = self.thread.open().context("no open round")?;
+            if r.open_cards().next().is_none() {
+                return Ok(());
+            }
+            let id = r.id.clone();
+            match ui::settle(&self.thread)? {
+                ThreadEvent::Pause => {
+                    // Left open: resume offers an ask round again.
+                    self.log(format!("paused at {id}"));
+                    self.save_thread();
+                    return pause();
+                }
+                ThreadEvent::Say { round, text } => {
+                    if round == id && !text.trim().is_empty() {
+                        self.discuss(text.trim());
+                    }
+                }
+                ThreadEvent::Settle { round, card, pick, text, how } => {
+                    if round != id {
+                        continue;
+                    }
+                    let r = self.thread.open_mut().context("no open round")?;
+                    let user_words = r.user_words();
+                    let discussed = r.discussed();
+                    let Some(c) = r.cards.iter_mut().find(|c| c.n == card && c.is_open()) else { continue };
+                    let opt = match pick {
+                        Some(i) => match c.options.get(i) {
+                            Some(o) => Some(o.clone()),
+                            None => continue,
+                        },
+                        // Own words answer only a question.
+                        None if matches!(c.kind, CardKind::Ask(_)) && !text.trim().is_empty() => None,
+                        None => continue,
+                    };
+                    let (text, how) = match &opt {
+                        Some(o) if o.words.is_some() && how == How::Discussion && discussed => (user_words, How::Discussion),
+                        Some(o) if o.words.is_some() => (text.trim().to_string(), if how == How::Discussion { How::Own } else { how }),
+                        Some(_) if matches!(c.kind, CardKind::Ask(_)) && !text.trim().is_empty() => (text.trim().to_string(), how),
+                        Some(o) => (o.value.clone(), how),
+                        None => (text.trim().to_string(), how),
+                    };
+                    c.settled = Some(Settled { pick, text, how, at: thread::now() });
+                    if opt.is_some_and(|o| o.pause) {
+                        r.closed = Some(Closed::Paused);
+                        self.st.sessions.remove(&format!("discuss:{id}"));
+                        self.save_thread();
+                        return pause();
+                    }
+                    self.save_thread();
+                }
+            }
+        }
+    }
+
+    /// The user said something in the thread: one read-only run of the
+    /// chat's agent, which sees the open cards and the step's report (T4).
+    /// Its reply, or a note when it failed or was stopped, joins the round.
+    fn discuss(&mut self, text: &str) {
+        let Some(r) = self.thread.open_mut() else { return };
+        let earlier = r.transcript(thread::TRANSCRIPT_MAX);
+        r.messages.push(Message { who: Who::You, text: text.into(), at: thread::now(), proposals: vec![] });
+        let n = r.messages.iter().filter(|m| m.who == Who::You).count();
+        let r = r.clone();
+        self.save_thread();
+        let reply = self.discussion_run(&r, n, &earlier, text);
+        let Some(open) = self.thread.open_mut() else { return };
+        match reply {
+            Ok((agent, text, proposals)) => {
+                let proposals = open.valid_proposals(proposals);
+                open.messages.push(Message { who: Who::Agent(agent), text, at: thread::now(), proposals });
+            }
+            Err(e) => {
+                self.st.sessions.remove(&format!("discuss:{}", r.id));
+                if e.is::<Stopped>() {
+                    open.note("stopped");
+                } else {
+                    let agent = self.cfg.agent_for("chat").map(|a| a.0.to_string()).unwrap_or_else(|_| "the agent".into());
+                    open.note(&format!("{agent} failed: {e:#}. Say it again to retry."));
+                }
+            }
+        }
+        self.save_thread();
+    }
+
+    /// The discussion agent's reply without its JSON block, and the
+    /// proposals in that block.
+    fn discussion_run(&mut self, r: &Round, n: usize, earlier: &str, message: &str) -> Result<(String, String, Vec<thread::Proposal>)> {
+        let agent = self.cfg.agent_for("chat")?.0.to_string();
+        let key = format!("discuss:{}", r.id);
+        let req = Req {
+            step: r.step.clone(),
+            builtin: false,
+            agent: Some(agent),
+            body: prompt::template("discuss.md")?,
+            mode: format!("discuss-{n}"),
+            schema: SCHEMA_DISCUSS,
+            vars: vec![
+                ("cards", cards_text(r)),
+                ("report", report_excerpt(r.report.as_deref())),
+                ("report_path", r.report.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(none)".into())),
+                ("messages", if earlier.is_empty() { "(nothing yet)".into() } else { earlier.to_string() }),
+                ("message", message.to_string()),
+            ],
+            // Whatever the agent's config says (T4).
+            readonly: true,
+            kb: false,
+            feedback: vec![],
+            session: Some(key.clone()),
+        };
+        let p = self.prepare(&req)?;
+        let o = self.execute(&p)?;
+        if let Some(id) = o.session_id {
+            self.st.sessions.insert(key, Session { agent: p.agent_name.clone(), id });
+        }
+        let proposals = parse::<DiscussResult>(&o.report).map(|d| d.proposals).unwrap_or_default();
+        let text = match o.report.rfind("```json") {
+            Some(i) => o.report[..i].trim_end().to_string(),
+            None => o.report.trim_end().to_string(),
+        };
+        Ok((p.agent_name, text, proposals))
     }
 
     fn kb_fetch(&mut self, step: &str, on: bool) {
@@ -744,11 +1004,13 @@ impl Engine {
             self.log(format!("using profile {}", path.display()));
             return Ok(Pos::Triage);
         }
-        let write_it = !self.st.profile_declined
-            && ui::confirm(&format!(
+        let write_it = !self.st.profile_declined && {
+            let title = format!(
                 "No project profile at {}. Generate it? (a checked-in summary of stack, tests and conventions that every step works from)",
                 path.display()
-            ))?;
+            );
+            self.decide("profile", Card::confirm(&title, "", None), None)?.pick == 0
+        };
         let target = if write_it {
             path
         } else {
@@ -781,10 +1043,10 @@ impl Engine {
         Ok(Pos::Triage)
     }
 
-    fn pick_workflow(workflows: &[Workflow]) -> Result<usize> {
+    fn pick_workflow(&mut self, workflows: &[Workflow]) -> Result<usize> {
         let labels: Vec<String> = workflows.iter().map(|w| format!("{}: {}", w.name, w.description)).collect();
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        ui::choose("Workflow:", &refs)
+        Ok(self.decide("triage", Card::choose("Workflow:", "", &refs, &[]), None)?.pick)
     }
 
     fn triage(&mut self) -> Result<Pos> {
@@ -801,7 +1063,7 @@ impl Engine {
         let mut feedback = vec![];
         loop {
             let req = self.builtin_req("triage", SCHEMA_TRIAGE)?.readonly().var("workflows", list.clone()).feedback(feedback.clone());
-            let (t, _) = self.invoke::<TriageResult>(req)?;
+            let (t, report) = self.invoke::<TriageResult>(req)?;
             let mut pick = workflows.iter().position(|w| w.name == t.workflow.trim());
             let mut b = String::new();
             line!(b, "Workflow: {}  ({})", pick.map(|i| workflows[i].name.as_str()).unwrap_or("unknown"), t.workflow);
@@ -818,21 +1080,22 @@ impl Engine {
             for (i, c) in t.criteria.iter().enumerate() {
                 line!(b, "  {}. {c}", i + 1);
             }
-            match ui::choose_in("Triage: approve?", &b, &["Approve", "Change the workflow", "Give feedback and triage again", "Pause"])? {
+            let card = Card::choose("Triage: approve?", &b, &["Approve", "Change the workflow", "Give feedback and triage again", "Pause"], &[(2, "What should change?")]);
+            let a = self.decide("triage", card, Some(report))?;
+            match a.pick {
                 0 if pick.is_some() => {}
                 0 => {
                     ui::warn(&format!("`{}` isn't one of the workflows: pick one.", t.workflow));
-                    pick = Some(Self::pick_workflow(&workflows)?);
+                    pick = Some(self.pick_workflow(&workflows)?);
                 }
                 1 => {
-                    let i = Self::pick_workflow(&workflows)?;
+                    let i = self.pick_workflow(&workflows)?;
                     pick = Some(i);
                     self.st.decisions.push(format!("Workflow set by the user: {}", workflows[i].name));
                 }
                 2 => {
-                    let f = ui::multiline("What should change?")?;
-                    self.st.decisions.push(format!("Triage feedback: {f}"));
-                    feedback.push(format!("The user's feedback on your previous proposal: {f}"));
+                    self.st.decisions.push(format!("Triage feedback: {}", a.text));
+                    feedback.push(format!("The user's feedback on your previous proposal: {}", a.feedback));
                     continue;
                 }
                 _ => return pause(),
@@ -858,10 +1121,13 @@ impl Engine {
         let who = match std::fs::read_to_string(&env_json).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
             Some(v) if v["who"].is_string() => v["who"].as_str().unwrap().to_string(),
             _ => {
-                let c = ui::choose(
+                let card = Card::choose(
                     "Who gets the test environment running for this project?",
+                    "",
                     &["Me: the agent checks and tells me what's missing", "The agent: it starts what exists, asks before creating anything"],
-                )?;
+                    &[],
+                );
+                let c = self.decide("environment", card, None)?.pick;
                 let who = if c == 0 { "the user" } else { "you (the agent)" };
                 std::fs::create_dir_all(project_dir(self.root()))?;
                 std::fs::write(&env_json, serde_json::json!({ "who": who }).to_string())?;
@@ -871,7 +1137,7 @@ impl Engine {
         let mut feedback = vec![];
         loop {
             let req = self.builtin_req("environment", SCHEMA_ENV)?.var("who", who.clone()).feedback(feedback.clone());
-            let (r, _) = self.invoke::<EnvResult>(req)?;
+            let (r, report) = self.invoke::<EnvResult>(req)?;
             self.st.env_started.extend(r.started.iter().cloned());
             if r.ok {
                 self.log("test environment is up");
@@ -883,7 +1149,7 @@ impl Engine {
                 line!(b, "{}: {}", m.what, m.check);
                 line!(b, "    $ {}", m.start_command);
             }
-            match ui::choose_in("The test environment isn't ready", &b, &["It's up now (or try again): check again", "Pause"])? {
+            match self.decide("environment", Card::choose("The test environment isn't ready", &b, &["It's up now (or try again): check again", "Pause"], &[]), Some(report))?.pick {
                 0 => feedback = vec!["The user says it should be up now: check again.".into()],
                 _ => return pause(),
             }
@@ -898,7 +1164,7 @@ impl Engine {
         feedback.extend(extra.iter().cloned());
         loop {
             let req = self.entry_req(e, SCHEMA_DESIGN)?.feedback(feedback.clone());
-            let (d, _) = self.invoke::<DesignResult>(req)?;
+            let (d, report) = self.invoke::<DesignResult>(req)?;
             if let Some(p) = self.escalated(&d.common)? {
                 return Ok(Flow::Goto(p));
             }
@@ -915,12 +1181,13 @@ impl Engine {
                 for (i, c) in d.criteria.iter().enumerate() {
                     line!(b, "  {}. {c}", i + 1);
                 }
-                match ui::choose_in("Design: approve?", &b, &["Approve", "Give feedback and revise", "Pause"])? {
+                let card = Card::choose("Design: approve?", &b, &["Approve", "Give feedback and revise", "Pause"], &[(1, "What should change?")]);
+                let a = self.decide(&e.id, card, Some(report))?;
+                match a.pick {
                     0 => {}
                     1 => {
-                        let f = ui::multiline("What should change?")?;
-                        self.st.decisions.push(format!("Design feedback: {f}"));
-                        feedback = vec![format!("The user's feedback on the design: {f}")];
+                        self.st.decisions.push(format!("Design feedback: {}", a.text));
+                        feedback = vec![format!("The user's feedback on the design: {}", a.feedback)];
                         continue;
                     }
                     _ => return pause(),
@@ -942,7 +1209,7 @@ impl Engine {
         feedback.extend(extra.iter().cloned());
         loop {
             let req = self.entry_req(e, SCHEMA_DIAGNOSE)?.feedback(feedback.clone());
-            let (d, _) = self.invoke::<DiagnoseResult>(req)?;
+            let (d, report) = self.invoke::<DiagnoseResult>(req)?;
             if let Some(p) = self.escalated(&d.common)? {
                 return Ok(Flow::Goto(p));
             }
@@ -974,15 +1241,15 @@ impl Engine {
             opts.push("Give feedback and diagnose again".into());
             opts.push("Pause".into());
             let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-            let c = ui::choose_in("Diagnosis: which fix?", &b, &refs)?;
+            let a = self.decide(&e.id, Card::choose("Diagnosis: which fix?", &b, &refs, &[(n, "What's wrong with the diagnosis?")]), Some(report))?;
+            let c = a.pick;
             if c < n {
                 let chosen = d.options[c].clone();
                 self.apply_diagnosis(&d, &chosen, true);
                 return Ok(Flow::Pass);
             } else if c == n {
-                let f = ui::multiline("What's wrong with the diagnosis?")?;
-                self.st.decisions.push(format!("Diagnosis feedback: {f}"));
-                feedback = vec![format!("The user's feedback on the diagnosis: {f}")];
+                self.st.decisions.push(format!("Diagnosis feedback: {}", a.text));
+                feedback = vec![format!("The user's feedback on the diagnosis: {}", a.feedback)];
             } else {
                 return pause();
             }
@@ -1193,13 +1460,36 @@ impl Engine {
         let (ti, ri) = w.final_entries();
         let te = ti.map(|i| w.entries[i].clone());
         let re = ri.map(|i| w.entries[i].clone());
+        // Questions the final check asked before scarn stopped (T8): settle
+        // them before either agent runs; the answers go to the step that asked.
+        let row = self.st.row_key(self.st.at);
+        let (mut t_extra, mut r_extra) = (vec![], vec![]);
+        if let Some(step) = self.thread.open().filter(|r| r.kind == RoundKind::Asks && r.row == row).map(|r| r.step.clone()) {
+            let answers = self.finish_asks()?;
+            self.save()?;
+            if te.as_ref().is_some_and(|e| e.step == step) {
+                t_extra = answers;
+            } else if re.as_ref().is_some_and(|e| e.step == step) {
+                r_extra = answers;
+            }
+        }
         let s = git::snapshot(self.root())?;
+        let test_req = |me: &Self, e: &Entry| -> Result<Req> {
+            let mut req = me.test_req(e, "final")?;
+            req.feedback.extend(t_extra.iter().cloned());
+            Ok(req)
+        };
+        let review_req = |me: &Self, e: &Entry| -> Result<Req> {
+            let mut req = me.review_req(e, "final", &s)?;
+            req.feedback.extend(r_extra.iter().cloned());
+            Ok(req)
+        };
         let test = match &te {
-            Some(e) => Some(self.prepare(&self.test_req(e, "final")?)?),
+            Some(e) => Some(self.prepare(&test_req(self, e)?)?),
             None => None,
         };
         let review = match &re {
-            Some(e) => Some(self.prepare(&self.review_req(e, "final", &s)?)?),
+            Some(e) => Some(self.prepare(&review_req(self, e)?)?),
             None => None,
         };
         let parts: Vec<String> = [test.as_ref().map(|p| format!("test → {}", p.agent_name)), review.as_ref().map(|p| format!("review → {}", p.agent_name))]
@@ -1226,14 +1516,14 @@ impl Engine {
         let t: Option<TestResult> = match (&te, &test, t_out) {
             (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<TestResult>(p, &o.report)) {
                 Ok(t) if t.common.asks.is_empty() => t,
-                _ => self.invoke::<TestResult>(self.test_req(e, "final")?)?.0,
+                _ => self.invoke::<TestResult>(test_req(self, e)?)?.0,
             }),
             _ => None,
         };
         let r: Option<(ReviewResult, PathBuf)> = match (&re, &review, r_out) {
             (Some(e), Some(p), Some(out)) => Some(match out.and_then(|o| Self::parse_out::<ReviewResult>(p, &o.report)) {
                 Ok(r) if r.common.asks.is_empty() => (r, p.report.clone()),
-                _ => self.invoke::<ReviewResult>(self.review_req(e, "final", &s)?)?,
+                _ => self.invoke::<ReviewResult>(review_req(self, e)?)?,
             }),
             _ => None,
         };
@@ -1289,7 +1579,8 @@ impl Engine {
         for m in &manual {
             line!(b, "- {}: {}", m.criterion, m.evidence);
         }
-        if !ui::confirm_in("Manual checks: let the agent launch the app (servers, test data, a browser) to check these?", &b)? {
+        let card = Card::confirm("Manual checks: let the agent launch the app (servers, test data, a browser) to check these?", &b, None);
+        if self.decide(&e.id, card, None)?.pick != 0 {
             self.log("manual checks left to the user");
             return Ok(Flow::Pass);
         }
@@ -1399,10 +1690,12 @@ impl Engine {
         line!(b);
         line!(b, "Reports: {}", st.dir().join("reports").display());
 
-        if ui::confirm_in(&format!("Acceptance: {}: is the work done correctly?", st.request), &b)? {
+        let card = Card::confirm(&format!("Acceptance: {}: is the work done correctly?", st.request), &b, Some("What's not okay?"));
+        let a = self.decide("acceptance", card, None)?;
+        if a.pick == 0 {
             return self.done();
         }
-        let f = ui::multiline("What's not okay?")?;
+        let (f, words) = (a.feedback, a.text);
         if self.st.round >= self.cfg.limits.rounds {
             ui::warn(&format!(
                 "Round {} rejected too. Repeated rejections usually mean the design or diagnosis is wrong, not the code.",
@@ -1413,7 +1706,7 @@ impl Engine {
         let mut opts: Vec<String> = entries.iter().map(|e| format!("{}: {}", e.id, e.description)).collect();
         opts.push("Pause".into());
         let refs: Vec<&str> = opts.iter().map(String::as_str).collect();
-        let c = ui::choose("Where should it go back to?", &refs)?;
+        let c = self.decide("acceptance", Card::choose("Where should it go back to?", "", &refs, &[]), None)?.pick;
         let Some(back) = entries.get(c) else { return pause() };
         self.st.round += 1;
         self.st.build_pass = 0;
@@ -1422,8 +1715,8 @@ impl Engine {
         self.st.loop_allowance.clear();
         self.st.sessions.clear();
         self.st.pending = vec![format!("Acceptance (round {}) sent back: {f}", self.st.round - 1)];
-        self.st.decisions.push(format!("Acceptance round {} rejected: {f}", self.st.round - 1));
-        self.log(format!("acceptance rejected, back to {}: {f}", back.id));
+        self.st.decisions.push(format!("Acceptance round {} rejected: {words}", self.st.round - 1));
+        self.log(format!("acceptance rejected, back to {}: {words}", back.id));
         Ok(Pos::Entry(c))
     }
 
@@ -1453,6 +1746,45 @@ impl Engine {
     }
 }
 
+/// Each open card, numbered, with its options (the recommendation marked);
+/// settled cards in one line, for the discussion agent.
+fn cards_text(r: &Round) -> String {
+    let mut out = String::new();
+    for c in &r.cards {
+        match &c.settled {
+            Some(s) => line!(out, "Card {} · {} · settled → {}", c.n, c.title, s.text),
+            None => {
+                line!(out, "Card {} · {} · open", c.n, c.title);
+                for l in c.body.lines() {
+                    line!(out, "  {l}");
+                }
+                for (i, o) in c.options.iter().enumerate() {
+                    let rec = if c.recommended == Some(i) { " (recommended)" } else { "" };
+                    let words = if o.words.is_some() { " (needs the user's words)" } else { "" };
+                    line!(out, "  option {i}: {}{rec}{words}", o.label);
+                }
+            }
+        }
+        line!(out);
+    }
+    out
+}
+
+/// The asking step's report, at most 20 000 characters: the end is kept,
+/// where the questions are.
+fn report_excerpt(path: Option<&Path>) -> String {
+    const MAX: usize = 20_000;
+    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else { return "(no report)".into() };
+    let n = text.chars().count();
+    if n <= MAX {
+        return text;
+    }
+    let kept: String = text.chars().skip(n - MAX).collect();
+    format!("(the start of the report is cut here; the whole report is in the file)\n…{kept}")
+}
+
+const SCHEMA_DISCUSS: &str = r#"{"summary": "", "asks": [], "escalate": null,
+ "proposals": [{"card": 1, "option": null, "answer": "the full answer text"}]}"#;
 const SCHEMA_PROFILE: &str = r#"{"summary": "", "asks": [], "escalate": null, "profile_path": "path written"}"#;
 const SCHEMA_TRIAGE: &str = r#"{"summary": "", "asks": [], "escalate": null,
  "workflow": "one of the workflow names listed above",

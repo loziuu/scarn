@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>scarn — workflow thread mockup</title>
+<style>
+  :root {
+    --bg: #1a1b23; --panel: #1f2029;
+    --accent: #b4a4e6; --info: #8cb8d8; --ok: #9cc49a; --warn: #e2c08d;
+    --err: #e09494; --link: #9fa8e0; --muted: #6f7486; --soft: #aeb3c0;
+    --chip: #343645; --ink: #1f2029; --text: #d8dbe4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111218; color: var(--text); font: 14px/1.45 "JetBrains Mono", "Fira Code", ui-monospace, Menlo, monospace; }
+  .page { max-width: 1240px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 16px; color: var(--accent); margin: 0 0 4px; font-weight: 600; }
+  .lead { color: var(--soft); margin: 0 0 16px; font-size: 13px; }
+  .states { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .states button { background: var(--chip); color: var(--soft); border: 0; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer; border-radius: 3px; }
+  .states button.on { background: var(--accent); color: var(--ink); }
+  .note { color: var(--soft); font-size: 13px; margin: 12px 2px 0; min-height: 3.5em; }
+  .note b { color: var(--warn); font-weight: normal; }
+
+  /* the terminal */
+  .term { background: var(--bg); border-radius: 8px; box-shadow: 0 10px 40px #0008; height: 720px; display: grid; grid-template-rows: 40px 1fr 22px; overflow: hidden; }
+  .hdr { padding: 3px 12px 0; border-bottom: 1px solid #2a2c38; }
+  .hdr .l1 { display: flex; gap: 10px; }
+  .hdr .l2 { color: var(--muted); font-size: 12px; }
+  .brand { color: var(--accent); font-weight: 700; }
+  .badge { padding: 0 6px; border-radius: 2px; color: var(--ink); }
+  .bw { background: var(--warn); } .bi { background: var(--info); } .bo { background: var(--ok); } .ba { background: var(--accent); }
+  .body { display: grid; grid-template-columns: 230px 1fr; min-height: 0; }
+  .main { display: grid; min-height: 0; }
+  .box { border: 1px solid var(--muted); border-radius: 6px; margin: 4px; position: relative; padding: 12px 10px 6px; overflow: hidden; min-height: 0; }
+  .box.focus { border-color: var(--accent); }
+  .box.waitb { border-color: var(--warn); }
+  .box > .t { position: absolute; top: -9px; left: 10px; background: var(--bg); padding: 0 4px; color: var(--soft); font-size: 13px; }
+  .box.focus > .t { color: var(--accent); }
+  .box.waitb > .t { color: var(--warn); }
+  .box > .bt { position: absolute; bottom: -9px; right: 10px; background: var(--bg); padding: 0 4px; color: var(--muted); font-size: 12px; }
+  .ftr { padding: 1px 10px; font-size: 12px; color: var(--muted); display: flex; gap: 14px; white-space: nowrap; overflow: hidden; }
+  .k { background: var(--chip); color: var(--soft); padding: 0 5px; margin-right: 4px; }
+
+  .pipe div { padding: 1px 0; white-space: nowrap; }
+  .done { color: var(--ok); } .run { color: var(--info); } .wait { color: var(--warn); } .todo { color: var(--muted); }
+  .m { color: var(--muted); } .s { color: var(--soft); } .i { color: var(--info); } .w { color: var(--warn); } .o { color: var(--ok); } .a { color: var(--accent); } .ln { color: var(--link); }
+  .out div { white-space: pre-wrap; }
+
+  /* thread */
+  .thread { display: grid; grid-template-rows: 1fr auto; height: 100%; gap: 6px; }
+  .msgs { overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; }
+  .who { font-size: 12px; color: var(--muted); }
+  .who b { font-weight: normal; }
+  .card { border-left: 3px solid var(--warn); background: #24252f; padding: 6px 10px; }
+  .card.settled { border-left-color: var(--ok); opacity: .8; }
+  .card .q { color: var(--text); }
+  .card .opts { margin-top: 4px; display: flex; flex-direction: column; gap: 1px; }
+  .opt { color: var(--soft); }
+  .opt .n { color: var(--ink); background: var(--soft); padding: 0 4px; margin-right: 6px; }
+  .opt.rec .n { background: var(--warn); }
+  .opt.sel { background: var(--chip); color: var(--text); }
+  .opt .tag { color: var(--warn); font-size: 12px; margin-left: 6px; }
+  .card .ans { color: var(--ok); margin-top: 3px; }
+  .proposal { border: 1px dashed var(--accent); padding: 4px 8px; margin-top: 4px; }
+  .input { border: 1px solid var(--muted); border-radius: 4px; padding: 3px 8px; color: var(--soft); }
+  .input.focus { border-color: var(--accent); color: var(--text); }
+  .cursor { background: var(--text); color: var(--bg); }
+  .tabs { display: flex; gap: 14px; color: var(--muted); margin-bottom: 6px; }
+  .tabs .on { color: var(--accent); text-decoration: underline; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>Workflow thread — design mockup</h1>
+  <p class="lead">Questions and gates go into a per-work conversation under the agent output, instead of a modal. Colours from <code>src/ui/theme.rs</code>; layout from <code>App::draw</code>.</p>
+
+  <div class="states" id="states">
+    <button data-s="1" class="on">1 · question arrives</button>
+    <button data-s="2">2 · discussing it</button>
+    <button data-s="3">3 · settling</button>
+    <button data-s="4">4 · gate: design approve</button>
+    <button data-s="0">before: today's popup</button>
+  </div>
+
+  <div class="term">
+    <!-- header -->
+    <div class="hdr">
+      <div class="l1"><span class="brand">scarn</span><span>add archiving to items</span><span class="m">· feature · items-archive</span>
+        <span style="margin-left:auto" id="hbadge"><span class="badge bw">⏸ waiting on you · design asks 2</span></span></div>
+      <div class="l2">claude · 4m12s · 182k tokens · $0.84</div>
+    </div>
+
+    <div class="body">
+      <!-- pipeline -->
+      <div class="box pipe" style="margin-right:0">
+        <span class="t">Pipeline</span>
+        <div class="done">✓ profile</div>
+        <div class="done">✓ triage</div>
+        <div class="wait" id="pdesign">◆ design  <span class="m">· 2 asks</span></div>
+        <div class="todo">○ implement</div>
+        <div class="todo">○ review</div>
+        <div class="todo">○ test</div>
+        <div class="todo">○ accept</div>
+        <div style="margin-top:14px" class="m">─────────────</div>
+        <div class="m">thread</div>
+        <div class="w" id="pthread">● 2 open</div>
+        <div class="m">14 messages</div>
+      </div>
+
+      <div class="main" style="grid-template-rows: 45% 55%">
+        <!-- agent output -->
+        <div class="box out" id="agentbox">
+          <span class="t">r1p0-design · claude</span>
+          <div class="i">⚙ Read src/items/handler.rs</div>
+          <div class="i">⚙ Grep "deleted_at|archived" src/</div>
+          <div class="s">Items are hard-deleted today (handler.rs:88). No soft-delete column</div>
+          <div class="s">exists. Two choices the user should make before I write the design…</div>
+          <div class="i">⚙ Write .scarn/design/items-archive.md</div>
+          <div class="m">↳ wrote 112 lines</div>
+          <div class="o">✓ finished in 1m48s · 2 asks</div>
+          <span class="bt">finished · paused for you</span>
+        </div>
+
+        <!-- bottom pane: thread (new) or modal-over-tabs (old) -->
+        <div class="box waitb" id="threadbox">
+          <span class="t" id="threadtitle">Workflow thread · items-archive · 2 open</span>
+          <div class="thread">
+            <div class="msgs" id="msgs"></div>
+            <div class="input" id="input"></div>
+          </div>
+        </div>
+
+        <div class="box hidden" id="oldbox">
+          <span class="t">Criteria &amp; proof</span>
+          <div class="tabs"><span class="on">Criteria &amp; proof</span><span>Decisions</span><span>Knowledge</span><span>State</span></div>
+          <div class="m">No criteria yet.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="ftr" id="footer"></div>
+  </div>
+
+  <p class="note" id="note"></p>
+</div>
+
+<!-- the old modal, drawn over the main area -->
+<template id="modal">
+  <div style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; background:#0007">
+    <div class="box" style="border-color:var(--warn); background:var(--bg); width:620px; padding:16px 14px 10px">
+      <span class="t" style="color:var(--warn)">design asks</span>
+      <div>Should archived items still be reachable by direct link?</div>
+      <div style="margin:10px 0 4px" class="opts">
+        <div class="opt rec sel"><span class="n">1</span>Yes, read-only <span class="tag">recommended</span></div>
+        <div class="opt"><span class="n">2</span>No, 404</div>
+        <div class="opt"><span class="n">3</span>Type my own answer…</div>
+      </div>
+      <div class="m" style="font-size:12px">question 1 of 2 · you can't see the next one yet</div>
+    </div>
+  </div>
+</template>
+
+<script>
+const Q1 = `<div class="card" id="c1"><div class="who"><b class="w">◆ design asks</b> · 1 of 2 · 14:02</div>
+  <div class="q">Should archived items still be reachable by direct link?</div>
+  <div class="opts"><div class="opt rec SEL1"><span class="n">1</span>Yes, read-only<span class="tag">recommended</span></div>
+  <div class="opt"><span class="n">2</span>No, return 404</div></div></div>`;
+const Q2 = `<div class="card" id="c2"><div class="who"><b class="w">◆ design asks</b> · 2 of 2 · 14:02</div>
+  <div class="q">Soft-delete column or separate archive table?</div>
+  <div class="opts"><div class="opt rec"><span class="n">1</span>Column archived_at<span class="tag">recommended</span></div>
+  <div class="opt"><span class="n">2</span>items_archive table</div></div></div>`;
+const Q1done = `<div class="card settled"><div class="who"><b class="o">✓ settled</b> · design asks 1 of 2</div>
+  <div class="q">Should archived items still be reachable by direct link?</div>
+  <div class="ans">→ Yes, read-only, with an "Archived" banner; owners can unarchive from it.</div></div>`;
+const you = (t, at) => `<div><div class="who"><b class="a">you</b> · ${at}</div><div>${t}</div></div>`;
+const agent = (t, at) => `<div><div class="who"><b class="i">claude</b> · read-only · ${at}</div><div class="s">${t}</div></div>`;
+
+const S = {
+  1: {
+    msgs: `<div class="m">── design · r1p0 ───────────────────────</div>` + Q1.replace('SEL1','') + Q2,
+    input: `<span class="m">Ask about it, or pick an answer…</span>`,
+    inputFocus: false, threadFocus: false,
+    footer: `<span><span class="k">Ctrl-T</span>thread</span><span><span class="k">Ctrl-W</span>chat</span><span><span class="k">↑↓</span>scroll output</span><span><span class="k">Ctrl-C</span>pause</span><span class="w" style="margin-left:auto">◆ design waits on 2 answers</span>`,
+    note: `The step finished with two asks. <b>Nothing pops up and focus isn't taken</b>: both questions land in the thread at once, the header, pipeline row and footer turn sand to say the workflow waits on you. You can keep reading the agent output first.`,
+  },
+  2: {
+    msgs: Q1.replace('SEL1','') + Q2 +
+      you(`what happens with links people already shared? and search?`, '14:04') +
+      agent(`Shared links keep working with option 1: GET /items/:id only filters on owner (handler.rs:41). Search uses items_search_idx (search.rs:17) and would need archived_at IS NULL added. With option 2 shared links break silently, which is the main argument against it.`, '14:04'),
+    input: `would a banner on the archived page be enough?<span class="cursor"> </span>`,
+    inputFocus: true, threadFocus: true,
+    footer: `<span><span class="k">Enter</span>send</span><span><span class="k">Alt-1..9</span>answer the open card</span><span><span class="k">Tab</span>next card</span><span><span class="k">Esc</span>back to output</span><span class="w" style="margin-left:auto">◆ design waits on 2 answers</span>`,
+    note: `<b>Typing means talking.</b> Free text goes to a read-only agent that sees the open cards, the step's report and state.md. The workflow stays paused, so there's no rush.`,
+  },
+  3: {
+    msgs: Q1done + Q2.replace('<div class="opt rec">','<div class="opt rec sel">') +
+      agent(`Then I'd settle card 2 on the column: archived_at plus a partial index keeps search fast, and unarchive is a single UPDATE.
+<div class="proposal"><span class="a">Settle 2 on:</span> Column archived_at, partial index on active rows   <span class="k">y</span>accept <span class="k">e</span>edit</div>`, '14:06'),
+    input: `<span class="m">Ask about it, or pick an answer…</span>`,
+    inputFocus: false, threadFocus: true,
+    footer: `<span><span class="k">y</span>accept proposal</span><span><span class="k">e</span>edit</span><span><span class="k">Alt-1..9</span>pick</span><span class="w" style="margin-left:auto">◆ 1 answer left · design resumes when all are settled</span>`,
+    note: `<b>Picking means answering.</b> Card 1 is settled, and the discussion is folded into what the step gets back ("Yes, read-only, with a banner…", not just "1"). The agent can propose a resolution you accept with one key. Once every card is settled, the step runs again.`,
+  },
+  4: {
+    msgs: Q1done.replace('design asks 1 of 2','design asks 1 of 2') +
+      `<div class="card settled"><div class="who"><b class="o">✓ settled</b> · design asks 2 of 2</div><div class="ans">→ Column archived_at, partial index on active rows.</div></div>` +
+      `<div class="m">── design · r1p1 ───────────────────────</div>` +
+      `<div class="card"><div class="who"><b class="w">◆ gate</b> · Design: approve? · 14:09</div>
+        <div class="q">Design doc: <span class="ln">.scarn/design/items-archive.md</span> · 6 criteria · 3 decisions</div>
+        <div class="opts"><div class="opt sel"><span class="n">1</span>Approve</div>
+        <div class="opt"><span class="n">2</span>Revise with what's said below</div>
+        <div class="opt"><span class="n">3</span>Pause</div></div></div>` +
+      you(`criterion 4 should also cover the API, not just the UI`, '14:10') +
+      agent(`Agreed: criterion 4 only checks the page. I'd add "GET /items?archived=true lists them for the owner". That would be revision feedback.`, '14:10'),
+    input: `<span class="m">Ask about it, or pick an answer…</span>`,
+    inputFocus: false, threadFocus: true,
+    footer: `<span><span class="k">Alt-2</span>revise with the discussion</span><span><span class="k">Alt-1</span>approve</span><span class="w" style="margin-left:auto">◆ design waits for approval</span>`,
+    note: `<b>Gates are cards too.</b> "Give feedback" no longer opens its own text popup: "Revise with what's said below" sends the discussion since the card appeared as the feedback. Failures and "limit reached" choices work the same way.`,
+  },
+};
+
+const $ = id => document.getElementById(id);
+function show(n) {
+  document.querySelectorAll('#states button').forEach(b => b.classList.toggle('on', b.dataset.s == n));
+  const old = n == 0;
+  $('threadbox').classList.toggle('hidden', old);
+  $('oldbox').classList.toggle('hidden', !old);
+  document.querySelectorAll('.term .modal-layer').forEach(e => e.remove());
+  if (old) {
+    const m = $('modal').content.firstElementChild.cloneNode(true);
+    m.classList.add('modal-layer');
+    document.querySelector('.term .main').style.position = 'relative';
+    document.querySelector('.term .main').appendChild(m);
+    $('footer').innerHTML = `<span><span class="k">↑↓</span>select</span><span><span class="k">1-9</span>pick</span><span><span class="k">Enter</span>confirm</span><span><span class="k">Ctrl-C</span>pause</span>`;
+    $('note').innerHTML = `Today: the view is forced to the workflow, a dialog covers it, keys are dropped for 400 ms, and the questions come one at a time. Discussing it means leaving the dialog, which you can't do without answering or pausing.`;
+    $('hbadge').innerHTML = `<span class="badge bw">waiting</span>`;
+    $('pthread').textContent = '—';
+    return;
+  }
+  const s = S[n];
+  $('msgs').innerHTML = s.msgs;
+  $('input').innerHTML = s.input;
+  $('input').classList.toggle('focus', s.inputFocus);
+  $('threadbox').classList.toggle('focus', s.threadFocus);
+  $('threadbox').classList.toggle('waitb', !s.threadFocus);
+  $('footer').innerHTML = s.footer;
+  $('note').innerHTML = s.note;
+  const open = n == 3 ? 1 : 1 + (n < 3 ? 1 : 0);
+  $('threadtitle').textContent = `Workflow thread · items-archive · ${n == 4 ? '1 gate open' : open + ' open'}`;
+  $('pthread').textContent = n == 4 ? '● gate open' : `● ${open} open`;
+  $('pdesign').innerHTML = n == 4 ? '◆ design  <span class="m">· approve?</span>' : `◆ design  <span class="m">· ${open} ask${open > 1 ? 's' : ''}</span>`;
+  $('hbadge').innerHTML = `<span class="badge bw">⏸ waiting on you · ${n == 4 ? 'design: approve?' : 'design asks ' + open}</span>`;
+}
+document.querySelectorAll('#states button').forEach(b => b.onclick = () => show(+b.dataset.s));
+show(1);
+</script>
+</body>
+</html>

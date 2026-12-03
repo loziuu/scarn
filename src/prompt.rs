@@ -1,5 +1,5 @@
 //! The harness's own prompts (common, profile, triage, environment, chat,
-//! compact): embedded defaults, overridable per file from
+//! compact, discuss): embedded defaults, overridable per file from
 //! `~/.config/scarn/prompts/`. Workflow steps are step files instead
 //! (`workflow::defs`).
 
@@ -16,6 +16,7 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("environment.md", include_str!("../prompts/environment.md")),
     ("chat.md", include_str!("../prompts/chat.md")),
     ("compact.md", include_str!("../prompts/compact.md")),
+    ("discuss.md", include_str!("../prompts/discuss.md")),
 ];
 
 pub fn names() -> impl Iterator<Item = &'static str> {
@@ -85,6 +86,15 @@ mod tests {
     fn all_templates_embedded() {
         for n in names() {
             assert!(!template(n).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_prompt_file_is_embedded() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let name = f.unwrap().file_name().to_string_lossy().to_string();
+            assert!(names().any(|n| n == name), "prompts/{name} isn't in EMBEDDED");
         }
     }
 }

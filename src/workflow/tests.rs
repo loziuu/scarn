@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{AgentConfig, OutputFormat, PromptVia};
+use crate::config::{AgentConfig, OutputFormat, PromptVia, StepSetting};
 use crate::ui::Frontend;
+
+/// What the user does in the thread, built from the round it acts on.
+type Ev = Box<dyn Fn(&Thread) -> ThreadEvent + Send>;
 
 #[derive(Default)]
 struct Script {
@@ -32,9 +35,30 @@ struct Script {
     /// Runs the user stops with Ctrl-C: `step:mode` (or `step`) and which
     /// of its runs, from 0.
     stop: Mutex<Vec<(String, usize)>>,
+    /// Thread events, the dashboard's way: the first whose key is in the
+    /// open round's first open card's title is used once. Without one, the
+    /// round is settled with the dialogs (the default `settle`).
+    events: Mutex<Vec<(String, Ev)>>,
+    /// Whether each run (`step:mode`) was read-only, the last time it ran.
+    readonly: Mutex<HashMap<String, bool>>,
+    /// Each run's (`step:mode`) label, the last time it ran.
+    labels: Mutex<HashMap<String, String>>,
+    /// Set while `settle` runs: every dialog the engine raises must come
+    /// through it, so the dashboard can show it as a card (T1).
+    in_settle: std::sync::atomic::AtomicBool,
+    /// Runs (`step:mode` or `step`) that fail once, as a crashed agent does.
+    fail: Mutex<Vec<String>>,
+    /// Dialogs raised outside `settle`; `H`'s drop fails the test on any.
+    outside: Mutex<Vec<String>>,
 }
 
 impl Script {
+    fn dialog(&self, title: &str) {
+        if !self.in_settle.load(std::sync::atomic::Ordering::SeqCst) {
+            self.outside.lock().unwrap().push(title.to_string());
+        }
+    }
+
     fn answer(&self, title: &str, default: Option<usize>) -> usize {
         let mut a = self.answers.lock().unwrap();
         if let Some(i) = a.iter().position(|(k, _)| title.contains(k.as_str())) {
@@ -59,22 +83,26 @@ impl Frontend for FakeUi {
     }
     fn panel(&self, _: &str, _: &str) {}
     fn choose(&self, title: &str, _: &str, options: &[&str]) -> Result<usize> {
+        self.0.dialog(title);
         self.0.seq.lock().unwrap().push(format!("? {title}"));
         let i = self.0.answer(title, Script::default_answer(title));
         assert!(i < options.len(), "{title}: answer {i} of {options:?}");
         Ok(i)
     }
     fn confirm(&self, title: &str, _: &str) -> Result<bool> {
+        self.0.dialog(title);
         self.0.seq.lock().unwrap().push(format!("? {title}"));
         Ok(self.0.answer(title, Some(1)) == 1)
     }
     fn input(&self, _: &str) -> Result<String> {
         Ok(String::new())
     }
-    fn multiline(&self, _: &str) -> Result<String> {
+    fn multiline(&self, prompt: &str) -> Result<String> {
+        self.0.dialog(prompt);
         Ok("not like that".into())
     }
     fn question(&self, _: &str, ask: &Ask) -> Result<String> {
+        self.0.dialog(&ask.question);
         Ok(ask.recommendation.clone().or_else(|| ask.options.first().cloned()).unwrap_or_else(|| "yes".into()))
     }
     fn agent_started(&self, _: &str, _: &str) {}
@@ -93,6 +121,43 @@ impl Frontend for FakeUi {
         false
     }
     fn close(&self, _: &str) {}
+    fn settle(&self, t: &Thread) -> Result<ThreadEvent> {
+        let title = t.open().and_then(|r| r.open_cards().next()).map(|c| c.title.clone()).unwrap_or_default();
+        let ev = {
+            let mut evs = self.0.events.lock().unwrap();
+            evs.iter().position(|(k, _)| title.contains(k.as_str())).map(|i| evs.remove(i).1)
+        };
+        match ev {
+            Some(f) => Ok(f(t)),
+            None => {
+                use std::sync::atomic::Ordering::SeqCst;
+                self.0.in_settle.store(true, SeqCst);
+                let r = ui::settle_with_dialogs(self, t);
+                self.0.in_settle.store(false, SeqCst);
+                r
+            }
+        }
+    }
+}
+
+fn open_id(t: &Thread) -> String {
+    t.open().expect("an open round").id.clone()
+}
+
+fn say(text: &'static str) -> Ev {
+    Box::new(move |t| ThreadEvent::Say { round: open_id(t), text: text.into() })
+}
+
+fn settle(card: usize, pick: Option<usize>, text: &'static str, how: How) -> Ev {
+    Box::new(move |t| ThreadEvent::Settle { round: open_id(t), card, pick, text: text.into(), how })
+}
+
+/// `Alt-Y`: the card's latest proposal.
+fn accept(card: usize) -> Ev {
+    Box::new(move |t| {
+        let p = t.open().unwrap().proposal(card).expect("a proposal").clone();
+        ThreadEvent::Settle { round: open_id(t), card, pick: p.option, text: p.answer, how: How::Proposal }
+    })
 }
 
 fn default_output(step: &str) -> Value {
@@ -156,6 +221,12 @@ impl H {
         self
     }
 
+    /// The user acts on the card titled `key` in the thread.
+    fn event(&self, key: &str, ev: Ev) -> &H {
+        self.script.events.lock().unwrap().push((key.into(), ev));
+        self
+    }
+
     fn state(&self) -> State {
         State {
             slug: format!("t-{}", self.root().file_name().unwrap().to_string_lossy()),
@@ -209,7 +280,16 @@ impl H {
             if script.stop.lock().unwrap().iter().any(|(k, n)| (*k == key || *k == p.step) && *n == nth) {
                 return Err(agent::Stopped.into());
             }
+            {
+                let mut fail = script.fail.lock().unwrap();
+                if let Some(i) = fail.iter().position(|k| *k == key || *k == p.step) {
+                    fail.remove(i);
+                    return Err(anyhow::anyhow!("exit status 1"));
+                }
+            }
             script.prompts.lock().unwrap().insert(key.clone(), (p.prompt.clone(), p.agent_name.clone()));
+            script.readonly.lock().unwrap().insert(key.clone(), p.readonly);
+            script.labels.lock().unwrap().insert(key.clone(), p.name.clone());
             let mut outs = script.outputs.lock().unwrap();
             let v = [key.as_str(), p.step.as_str()]
                 .iter()
@@ -261,6 +341,17 @@ impl H {
 
     fn prompt(&self, key: &str) -> (String, String) {
         self.script.prompts.lock().unwrap().get(key).cloned().unwrap_or_else(|| panic!("{key} didn't run"))
+    }
+}
+
+/// Every engine test also checks that no dialog came past the thread: in
+/// the dashboard, each one is a card and none is a popup (T1, T2).
+impl Drop for H {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let outside = self.script.outside.lock().unwrap();
+            assert!(outside.is_empty(), "dialogs raised outside `settle`: {outside:?}");
+        }
     }
 }
 
@@ -896,4 +987,258 @@ fn a_state_without_runs_still_loads() {
     json.as_object_mut().unwrap().remove("runs");
     std::fs::write(dir.join("state.json"), json.to_string()).unwrap();
     assert!(State::load(&dir).unwrap().runs.is_empty());
+}
+
+// ---------------------------------------------------- the workflow thread
+
+/// The work's ask round (rounds before it are triage's gate and the like).
+fn asks_of(t: &Thread) -> &Round {
+    t.rounds.iter().find(|r| r.kind == RoundKind::Asks).expect("an ask round")
+}
+
+fn two_asks() -> Value {
+    json!({"asks": [
+        {"question": "Link?", "options": ["Yes", "No"], "recommendation": "Yes"},
+        {"question": "Column or table?", "options": ["Column", "Table"]}
+    ]})
+}
+
+#[test]
+fn asks_are_one_round_talked_through_with_the_chat_agent_and_settled() {
+    let h = H::new();
+    h.out("design", two_asks()).out(
+        "design:discuss-1",
+        json!({"proposals": [{"card": 2, "option": 1, "answer": "Table, kept apart"}, {"card": 9, "answer": "x"}, {"card": 1, "option": 7, "answer": "x"}]}),
+    );
+    // Before talking, the step's report is on disk, as a real run leaves it.
+    h.event("design asks", Box::new(|t| {
+        std::fs::write(t.open().unwrap().report.as_ref().unwrap(), "Design report: links keep working.").unwrap();
+        ThreadEvent::Say { round: open_id(t), text: "what about links?".into() }
+    }))
+    .event("design asks", settle(1, Some(1), "No", How::Pick))
+    .event("design asks", accept(2));
+    let mut cfg = h.cfg();
+    cfg.steps.insert("chat".into(), StepSetting::Agent("other".into()));
+    let mut e = h.engine_with(cfg, h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    assert_eq!(h.seq(), with_head(&["design", "design:discuss-1", "design", "? Design: approve?"], tail()));
+
+    let (p, agent) = h.prompt("design:discuss-1");
+    assert_eq!(agent, "other", "the chat step's agent");
+    assert!(h.script.readonly.lock().unwrap()["design:discuss-1"], "read-only, whatever the config says");
+    for needle in ["Link?", "option 0: Yes (recommended)", "option 1: No", "Column or table?", "option 1: Table", "Design report: links keep working.", "what about links?"] {
+        assert!(p.contains(needle), "missing {needle:?}:\n{p}");
+    }
+    let run = e.st.runs.iter().flat_map(|r| r.agents.iter()).any(|a| a.name.contains("discuss"));
+    assert!(!run, "a discussion isn't a step run");
+
+    let t = Thread::load(&e.st.dir()).0;
+    let r = asks_of(&t);
+    assert_eq!(r.closed, Some(Closed::Settled));
+    assert_eq!(r.messages[1].who, Who::Agent("other".into()));
+    assert_eq!(r.messages[1].text, "report", "the reply without its JSON block");
+    assert_eq!(r.messages[1].proposals, vec![thread::Proposal { card: 2, option: Some(1), answer: "Table, kept apart".into() }]);
+    assert_eq!(r.cards[1].settled.as_ref().unwrap().text, "Table, kept apart");
+
+    assert!(e.st.decisions.contains(&"Link? → No".to_string()) && e.st.decisions.contains(&"Column or table? → Table, kept apart".to_string()), "{:?}", e.st.decisions);
+    let p = h.prompt("design").0;
+    for needle in ["- The user decided: Link? → No", "- The user decided: Column or table? → Table, kept apart", "- The user talked these questions through before deciding:\nyou: what about links?\nother: report"] {
+        assert!(p.contains(needle), "missing {needle:?}:\n{p}");
+    }
+    assert!(!e.st.sessions.keys().any(|k| k.starts_with("discuss:")), "the round's session is dropped");
+}
+
+#[test]
+fn without_discussion_the_feedback_is_as_before() {
+    let h = H::new();
+    h.out("design", two_asks());
+    h.run();
+    let p = h.prompt("design").0;
+    assert!(p.contains("- The user decided: Link? → Yes\n- The user decided: Column or table? → Column\n"), "{p}");
+    assert!(!p.contains("talked"), "{p}");
+}
+
+#[test]
+fn ctrl_c_in_the_thread_pauses_and_resume_offers_the_round_before_the_step_runs() {
+    let h = H::new();
+    h.out("design", two_asks());
+    h.event("design asks", settle(2, Some(1), "Table", How::Pick))
+        .event("design asks", say("hm"))
+        .event("design asks", Box::new(|_| ThreadEvent::Pause));
+    let mut e = h.engine(h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    assert_eq!(h.seq(), with_head(&["design", "design:discuss-1"], vec![]));
+    let t = Thread::load(&e.st.dir()).0;
+    assert!(asks_of(&t).is_open(), "left open");
+    assert_eq!(asks_of(&t).messages.len(), 2);
+
+    h.event("design asks", settle(1, Some(0), "Yes", How::Pick));
+    let mut e = h.engine(e.st.clone());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    assert_eq!(h.seq()[..2], v(&["design", "? Design: approve?"]), "design runs once, after the answers");
+    let p = h.prompt("design").0;
+    assert!(p.contains("The user decided: Link? → Yes") && p.contains("Column or table? → Table") && p.contains("you: hm"), "{p}");
+    let t = Thread::load(&e.st.dir()).0;
+    assert_eq!(asks_of(&t).closed, Some(Closed::Settled), "the same round, settled");
+    assert_eq!(t.rounds.iter().filter(|r| r.kind == RoundKind::Asks).count(), 1);
+}
+
+#[test]
+fn a_stopped_discussion_notes_it_and_the_round_stays_open() {
+    let h = H::new();
+    h.out("design", two_asks());
+    h.script.stop.lock().unwrap().push(("design:discuss-1".into(), 0));
+    h.event("design asks", say("hm"));
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Done), "the workflow didn't pause");
+    let t = Thread::load(&e.st.dir()).0;
+    assert_eq!(asks_of(&t).messages.last().map(|m| (m.who.clone(), m.text.as_str())), Some((Who::Note, "stopped")));
+}
+
+#[test]
+fn a_gate_takes_the_discussion_as_its_feedback() {
+    let h = H::new();
+    h.event("Design: approve?", say("shorter please")).event("Design: approve?", settle(1, Some(1), "", How::Discussion));
+    let (_, e) = h.run();
+    assert_eq!(h.seq(), with_head(&["design", "design:discuss-1", "design", "? Design: approve?"], tail()));
+    assert!(e.st.decisions.contains(&"Design feedback: shorter please".to_string()), "only the user's words: {:?}", e.st.decisions);
+    let p = h.prompt("design").0;
+    assert!(p.contains("The user's feedback on the design: The user talked it through before deciding:\nyou: shorter please\nfake: report"), "{p}");
+}
+
+#[test]
+fn other_open_rounds_are_interrupted_and_a_broken_thread_is_set_aside() {
+    let h = H::new();
+    let st = h.state();
+    let mut t = Thread::default();
+    t.rounds.push(Round { id: "r1p0-triage-1".into(), step: "triage".into(), row: "triage".into(), round: 1, kind: RoundKind::Choice, ..Default::default() });
+    t.save(&st.dir()).unwrap();
+    let mut e = h.engine(st);
+    e.run().unwrap();
+    let t = Thread::load(&e.st.dir()).0;
+    assert_eq!(t.rounds[0].closed, Some(Closed::Interrupted));
+    assert_eq!(t.rounds[0].messages[0].text, "scarn stopped here; this is asked again");
+
+    let h = H::new();
+    let st = h.state();
+    std::fs::create_dir_all(st.dir()).unwrap();
+    std::fs::write(st.dir().join("thread.json"), "{oops").unwrap();
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Done));
+    assert!(e.st.dir().join("thread.json.bad").exists());
+    assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.contains("thread.json.bad")));
+    assert!(e.st.dir().join("state.json").exists());
+}
+
+#[test]
+fn two_asks_open_one_round_with_two_cards_and_the_discussion_is_labelled_as_a_workflow_run() {
+    let h = H::new();
+    h.out("design", two_asks());
+    h.event("design asks", Box::new(|t| {
+        let r = t.open().unwrap();
+        // Both questions are open together, before anything is answered.
+        assert_eq!((r.kind, r.cards.len(), r.open_cards().count()), (RoundKind::Asks, 2, 2));
+        ThreadEvent::Say { round: open_id(t), text: "hm".into() }
+    }));
+    h.run();
+    assert_eq!(h.script.labels.lock().unwrap()["design:discuss-1"], "r1p0-design-discuss-1");
+    assert_eq!(agent::kind("r1p0-design-discuss-1"), agent::Kind::Workflow, "Ctrl-C stops it as a workflow run");
+}
+
+#[test]
+fn pause_on_a_gate_card_pauses_the_work() {
+    let h = H::new();
+    h.event("Design: approve?", settle(1, Some(2), "Pause", How::Pick));
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Paused));
+    assert_eq!(h.seq(), with_head(&["design"], vec![]));
+    let t = Thread::load(&e.st.dir()).0;
+    let gate = t.rounds.iter().find(|r| r.step == "design").unwrap();
+    assert_eq!(gate.closed, Some(Closed::Paused));
+}
+
+#[test]
+fn a_gate_without_discussion_takes_the_typed_words() {
+    let h = H::new();
+    // The dashboard opened the input with the option's prompt; Enter settles.
+    h.event("Design: approve?", settle(1, Some(1), "shorter", How::Own));
+    let (_, e) = h.run();
+    assert_eq!(h.seq(), with_head(&["design", "design", "? Design: approve?"], tail()));
+    assert!(e.st.decisions.contains(&"Design feedback: shorter".to_string()), "{:?}", e.st.decisions);
+    let p = h.prompt("design").0;
+    assert!(p.contains("The user's feedback on the design: shorter") && !p.contains("talked"), "{p}");
+}
+
+#[test]
+fn stale_or_impossible_events_are_dropped() {
+    let h = H::new();
+    h.out("design", two_asks());
+    h.event("design asks", Box::new(|_| ThreadEvent::Settle { round: "r9p9-other-1".into(), card: 1, pick: Some(0), text: "x".into(), how: How::Pick }))
+        .event("design asks", settle(7, Some(0), "x", How::Pick))
+        .event("design asks", settle(1, Some(5), "x", How::Pick))
+        .event("design asks", settle(1, Some(1), "No", How::Pick))
+        // Card 1 is settled now: a second pick on it can't answer twice.
+        .event("design asks", settle(1, Some(0), "Yes", How::Pick))
+        .event("design asks", Box::new(|t| {
+            assert_eq!(t.open().unwrap().card(1).unwrap().settled.as_ref().unwrap().text, "No");
+            ThreadEvent::Settle { round: open_id(t), card: 2, pick: Some(0), text: "Column".into(), how: How::Pick }
+        }));
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Done));
+    assert!(e.st.decisions.contains(&"Link? → No".to_string()) && e.st.decisions.contains(&"Column or table? → Column".to_string()), "{:?}", e.st.decisions);
+}
+
+#[test]
+fn the_profile_environment_and_agent_failure_dialogs_are_cards_too() {
+    let h = H::new();
+    std::fs::remove_file(h.root().join(".scarn/profile.md")).unwrap();
+    std::fs::remove_file(project_dir(h.root()).join("env.json")).unwrap();
+    h.out("environment", json!({"ok": false, "missing": [{"what": "db", "check": "pg_isready", "start_command": "docker start db"}]}));
+    h.answer("isn't ready", 0).answer("The agent failed", 0);
+    h.script.fail.lock().unwrap().push("implement".into());
+    // Yes, generate it; the file appears as the profile agent would leave it.
+    let profile = h.root().join(".scarn/profile.md");
+    h.event("No project profile at", Box::new(move |t| {
+        std::fs::write(&profile, "# profile\n").unwrap();
+        ThreadEvent::Settle { round: open_id(t), card: 1, pick: Some(0), text: "Yes".into(), how: How::Pick }
+    }));
+    let (o, e) = h.run();
+    assert!(matches!(o, Outcome::Done));
+    let seq = h.seq();
+    assert_eq!(seq[0], "profile:write", "generated: {seq:?}");
+    for title in ["? Who gets the test environment", "? The test environment isn't ready", "? The agent failed"] {
+        assert!(seq.iter().any(|s| s.starts_with(title)), "missing {title:?}: {seq:?}");
+    }
+    // Each one was a round of the thread (and `H`'s drop checks no dialog
+    // came past it).
+    let t = Thread::load(&e.st.dir()).0;
+    for title in ["No project profile at", "Who gets the test environment", "The test environment isn't ready", "The agent failed"] {
+        let r = t.rounds.iter().find(|r| r.cards[0].title.starts_with(title)).unwrap_or_else(|| panic!("no round for {title:?}"));
+        assert_eq!((r.kind, r.closed), (RoundKind::Choice, Some(Closed::Settled)));
+    }
+}
+
+#[test]
+fn questions_the_final_check_left_open_are_settled_before_it_runs_again() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}))
+        .out("test:final", json!({"asks": [{"question": "Run the slow suite?", "options": ["Yes", "No"]}]}))
+        .out("test:final", json!({"asks": [{"question": "Run the slow suite?", "options": ["Yes", "No"]}]}));
+    h.event("test asks", Box::new(|_| ThreadEvent::Pause));
+    let mut e = h.engine(h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Paused));
+    // The final pair, then test on its own for its questions (`seq` shows both as `final`).
+    assert_eq!(h.seq(), with_head(&["implement", "test:area", "review:pass", "final", "final"], vec![]));
+    assert_eq!(e.st.at, Pos::Final);
+    assert!(asks_of(&Thread::load(&e.st.dir()).0).is_open());
+
+    h.event("test asks", settle(1, Some(1), "No", How::Pick));
+    let mut e = h.engine(e.st.clone());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    assert_eq!(h.seq(), v(&["final", ACCEPT, "profile:update"]), "settled first, then both run once");
+    assert!(h.prompt("test:final").0.contains("The user decided: Run the slow suite? → No"));
+    assert!(!h.prompt("review:final").0.contains("Run the slow suite?"), "only the step that asked gets the answers");
+    let t = Thread::load(&e.st.dir()).0;
+    assert!(t.open().is_none(), "no round left open");
+    assert_eq!(asks_of(&t).closed, Some(Closed::Settled));
 }

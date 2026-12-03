@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Ask {
     pub question: String,
@@ -129,6 +129,9 @@ result!(ReviewResult {
     unrelated_files: Vec<String>,
 });
 result!(FireDrillResult { checks: Vec<Check> });
+// The thread's discussion agent: what it proposes to settle. Not a step
+// contract; lenient like the rest, and no block means no proposals.
+result!(DiscussResult { proposals: Vec<crate::thread::Proposal> });
 
 /// The `generic` contract, for any user step.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

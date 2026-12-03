@@ -123,9 +123,15 @@ Keys (dashboard)
   Esc                close the chat pane
   Ctrl-C             stop: the answer or workflow step in view, else the other one;
                      press it again while stopping to go on to leaving. With nothing
-                     running, leave like /quit (the conversation is saved)
-  A workflow question switches to the workflow; keys typed in the first moment after
-  a dialog opens are ignored, so chat text can't answer it.";
+                     running, leave like /quit (the conversation is saved). With the
+                     workflow waiting on you and nothing running, pause the work
+Workflow thread (the workflow's questions and gates, as cards; nothing pops up)
+  Ctrl-T             go to the thread (again, or Esc: back to the agent output)
+  Enter              ask the read-only discussion agent about the open cards
+  Tab / Shift-Tab    next / previous open card
+  Alt-1..9           answer the selected card with that option
+  Alt-Y              accept the agent's proposal for the card
+  Alt-E              write your own answer for the card";
 
 const KEYS_SIMPLE: &str = "\
 Keys (simple)
@@ -823,6 +829,10 @@ mod tests {
     #[test]
     fn dashboard_keys_name_shift_enter_for_a_new_line() {
         assert!(KEYS_DASHBOARD.contains("Shift-Enter  new line"), "{KEYS_DASHBOARD}");
+        for key in ["Ctrl-T", "Tab / Shift-Tab", "Alt-1..9", "Alt-Y", "Alt-E", "pause the work"] {
+            assert!(KEYS_DASHBOARD.contains(key), "{key}: {KEYS_DASHBOARD}");
+        }
+        assert!(!KEYS_DASHBOARD.contains("switches to the workflow"), "{KEYS_DASHBOARD}");
         // Split, so a grep for the old key over src only finds real UI text.
         assert!(!KEYS_DASHBOARD.contains(concat!("Alt", "-Enter")), "{KEYS_DASHBOARD}");
         assert!(!help().contains(concat!("Alt", "-Enter")));

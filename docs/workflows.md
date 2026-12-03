@@ -344,6 +344,9 @@ so retrieved KB text still can't inject placeholders. scarn still never commits.
   triage and acceptance.
 - **Limit dialog:** titled `<from> → <to>: limit reached`, with the options from D6 and
   today's "what keeps coming back" body.
+- **Gates and other engine dialogs in the dashboard:** since `docs/workflow-thread.md`,
+  every dialog the engine raises (asks, gates, limit, failure and escalation choices) is
+  a card in the workflow thread, not a popup. The simple UI still shows them as dialogs.
 - **Simple UI:** no change beyond the texts above.
 
 ## Acceptance criteria

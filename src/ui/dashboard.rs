@@ -30,6 +30,7 @@ use crate::agent::{Kind, Usage, is_chat, kind};
 use crate::config::{DashboardConfig, ToolCalls};
 use crate::results::Ask;
 use crate::state::{Pos, State};
+use crate::thread::{CardKind, How, Round, RoundKind, Thread, ThreadEvent, Who};
 use crate::workflow::defs;
 
 // ------------------------------------------------------------------ protocol
@@ -69,6 +70,8 @@ enum Msg {
     ChatClear,
     Workflow(bool),
     Close(Sender<()>),
+    /// The work's thread, whole, after every change (T9).
+    Thread(Box<Thread>),
 }
 
 pub struct Dashboard {
@@ -76,6 +79,8 @@ pub struct Dashboard {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// What the user sends in the chat.
     inbox: Mutex<Receiver<String>>,
+    /// What the user does in the workflow thread.
+    thread_inbox: Mutex<Receiver<ThreadEvent>>,
 }
 
 /// The terminal modes the dashboard sets after ratatui enters the
@@ -126,6 +131,7 @@ impl Dashboard {
     pub fn start(cfg: DashboardConfig) -> Result<Dashboard> {
         let (tx, rx) = mpsc::channel();
         let (chat_tx, inbox) = mpsc::channel();
+        let (thread_tx, thread_inbox) = mpsc::channel();
         // ratatui::init enters the alternate screen and raw mode, and
         // installs a panic hook that restores the terminal.
         let terminal = ratatui::try_init()?;
@@ -133,6 +139,7 @@ impl Dashboard {
         terminal_modes(true, mouse);
         let thread = std::thread::Builder::new().name("dashboard".into()).spawn(move || {
             let mut app = App::new(cfg, chat_tx);
+            app.thread_tx = thread_tx;
             let r = app.run(terminal, rx);
             terminal_modes(false, mouse);
             ratatui::restore();
@@ -148,7 +155,7 @@ impl Dashboard {
                 return Err(e.into());
             }
         };
-        Ok(Dashboard { tx, thread: Mutex::new(Some(thread)), inbox: Mutex::new(inbox) })
+        Ok(Dashboard { tx, thread: Mutex::new(Some(thread)), inbox: Mutex::new(inbox), thread_inbox: Mutex::new(thread_inbox) })
     }
 
     fn send(&self, m: Msg) {
@@ -260,6 +267,15 @@ impl Frontend for Dashboard {
         }
         println!("{outcome}");
     }
+    fn thread(&self, t: &Thread) {
+        self.send(Msg::Thread(Box::new(t.clone())))
+    }
+    /// Shows the round and waits for what the user does with it; no dialog
+    /// opens and nothing takes the focus. A closed dashboard pauses.
+    fn settle(&self, t: &Thread) -> Result<ThreadEvent> {
+        self.thread(t);
+        self.thread_inbox.lock().unwrap().recv().map_err(|_| Paused.into())
+    }
 }
 
 // ----------------------------------------------------------------------- app
@@ -287,11 +303,22 @@ struct AgentPane {
     ended: Option<(u64, bool)>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
     Agent,
     Tabs,
     Pipeline,
+    /// The workflow thread, in the bottom pane (`Ctrl-T`).
+    Thread,
+}
+
+/// The thread's input box answers a card instead of talking: `Alt-E`, or
+/// an option that needs the user's words.
+struct Edit {
+    card: usize,
+    pick: Option<usize>,
+    /// The box's title: `Answer for card 2`, `What should change?`.
+    title: String,
 }
 
 /// The agent area pinned to one run of one pipeline row, instead of
@@ -322,6 +349,7 @@ enum Region {
     Pipeline,
     Chat,
     Dialog,
+    Thread,
 }
 
 /// A drag, in screen cells, kept inside the region it started in.
@@ -446,6 +474,25 @@ struct App {
     /// Runs Ctrl-C asked to stop, until their `AgentEnd`: they no longer
     /// count as running, so the next Ctrl-C goes on down the list.
     stopping: Vec<String>,
+    /// The engine's latest thread; the dashboard keeps only view state of
+    /// its own (T9).
+    thread: Thread,
+    /// Where the thread's keys go: the engine's `settle`.
+    thread_tx: Sender<ThreadEvent>,
+    /// A round is open and the user hasn't gone back to the tabs since it
+    /// opened: the bottom pane shows the thread (T6).
+    thread_shown: bool,
+    /// The open round the last snapshot had, to spot a new one.
+    thread_seen: Option<String>,
+    /// The selected card's number in the open round.
+    thread_sel: usize,
+    thread_scroll: usize,
+    thread_draft: String,
+    thread_edit: Option<Edit>,
+    /// Cards answered and not yet settled in a snapshot: (round, card).
+    settling: Vec<(String, usize)>,
+    /// A message was sent and its reply hasn't come yet.
+    said: bool,
 }
 
 impl App {
@@ -491,6 +538,17 @@ impl App {
             notice: None,
             stop: Box::new(crate::agent::stop),
             stopping: vec![],
+            thread: Thread::default(),
+            // `Dashboard::start` connects it to the engine.
+            thread_tx: mpsc::channel().0,
+            thread_shown: false,
+            thread_seen: None,
+            thread_sel: 0,
+            thread_scroll: 0,
+            thread_draft: String::new(),
+            thread_edit: None,
+            settling: vec![],
+            said: false,
         }
     }
 
@@ -614,6 +672,7 @@ impl App {
                     self.view = View::Workflow;
                     self.agent_scroll = 0;
                     self.messages.clear();
+                    self.reset_thread();
                     // A new work reuses run names (`r1p0-triage`): the old
                     // work's panes must not answer for them.
                     self.agents.retain(|a| is_chat(&a.label) || a.ended.is_none());
@@ -623,11 +682,32 @@ impl App {
                 } else {
                     self.view = View::Chat;
                     self.chat_open = false;
+                    // A paused work leaves its round open in thread.json, but
+                    // nothing waits on it here any more: `/resume` shows it again.
+                    self.reset_thread();
                 }
             }
             Msg::Close(done) => {
                 let _ = done.send(());
                 self.quit = true;
+            }
+            // Nothing pops up and the focus stays where it is (T6); a new
+            // round only shows the thread in the bottom pane again.
+            Msg::Thread(t) => {
+                let open = t.open().map(|r| r.id.clone());
+                if open != self.thread_seen {
+                    if open.is_some() {
+                        self.thread_shown = true;
+                        self.thread_scroll = 0;
+                    }
+                    self.thread_edit = None;
+                    self.thread_seen = open;
+                }
+                self.settling.retain(|(r, n)| t.open().is_some_and(|o| o.id == *r && o.card(*n).is_some_and(|c| c.is_open())));
+                // The reply (or a note) came.
+                self.said &= t.open().and_then(|r| r.messages.last()).is_some_and(|m| m.who == Who::You);
+                self.thread = *t;
+                self.fix_sel();
             }
         }
     }
@@ -650,7 +730,16 @@ impl App {
     /// the other kind, else leave as before.
     fn ctrl_c(&mut self) {
         let order = if self.view == View::Chat || self.chat_open { [Kind::Chat, Kind::Workflow] } else { [Kind::Workflow, Kind::Chat] };
-        if !order.into_iter().any(|k| self.stop_kind(k)) {
+        if order.into_iter().any(|k| self.stop_kind(k)) {
+            return;
+        }
+        // Cards open and nothing running: pause, as Ctrl-C in a dialog did (T7).
+        // Only while a workflow runs (in a chat session, `workflow_active`),
+        // or a Pause would wait in the inbox for the next work.
+        if self.thread.open().is_some() && (self.workflow_active || !self.chat_mode) {
+            let _ = self.thread_tx.send(ThreadEvent::Pause);
+            self.notice = Some(("Pausing the work…".into(), c(WARN), Instant::now()));
+        } else {
             self.ask_quit();
         }
     }
@@ -722,6 +811,16 @@ impl App {
             Overlay::None => {
                 if ctrl_c {
                     self.ctrl_c();
+                    return;
+                }
+                if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                    return self.toggle_thread();
+                }
+                let workflow = self.view == View::Workflow && !self.chat_open;
+                if workflow && self.focus == Focus::Thread {
+                    return self.thread_key(k);
+                }
+                if workflow && self.card_key(k) {
                     return;
                 }
                 if self.view == View::Chat || self.chat_open {
@@ -820,10 +919,19 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') if pipeline => return self.move_cursor(true),
             _ => {}
         }
+        if self.thread_in_pane() {
+            match k.code {
+                // The pane shows the thread: the tab keys bring the tabs back.
+                KeyCode::Tab | KeyCode::Right | KeyCode::BackTab | KeyCode::Left => return self.thread_shown = false,
+                KeyCode::Char('1'..='4') | KeyCode::Char('f') => self.thread_shown = false,
+                _ => {}
+            }
+        }
         // With the pipeline focused, PgUp/PgDn still scroll the agent area.
         let scroll = match self.focus {
             Focus::Agent | Focus::Pipeline => &mut self.agent_scroll,
             Focus::Tabs => &mut self.tab_scroll,
+            Focus::Thread => &mut self.thread_scroll,
         };
         match k.code {
             KeyCode::Tab | KeyCode::Right => {
@@ -842,7 +950,7 @@ impl App {
                 self.focus = match self.focus {
                     Focus::Agent => Focus::Tabs,
                     Focus::Tabs => Focus::Pipeline,
-                    Focus::Pipeline => Focus::Agent,
+                    Focus::Pipeline | Focus::Thread => Focus::Agent,
                 };
             }
             KeyCode::Up | KeyCode::Char('k') => *scroll += 1,
@@ -852,6 +960,225 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => *scroll = 0,
             _ => {}
         }
+    }
+
+    // ---------------------------------------------------------------- thread
+
+    /// Forgets the thread and its view state: a work starts or ends.
+    fn reset_thread(&mut self) {
+        self.thread = Thread::default();
+        self.thread_seen = None;
+        self.thread_shown = false;
+        self.thread_draft.clear();
+        self.thread_edit = None;
+        self.settling.clear();
+        self.said = false;
+        if self.focus == Focus::Thread {
+            self.focus = Focus::Agent;
+        }
+    }
+
+    /// The bottom pane shows the thread: it has the focus, or a round is
+    /// open and the user hasn't gone back to the tabs (T6).
+    fn thread_in_pane(&self) -> bool {
+        !self.chat_open && (self.focus == Focus::Thread || (self.thread_shown && self.thread.open().is_some()))
+    }
+
+    /// `Ctrl-T`: to the thread from anywhere; again, back to the output.
+    fn toggle_thread(&mut self) {
+        if self.view == View::Workflow && !self.chat_open && self.focus == Focus::Thread {
+            self.focus = Focus::Agent;
+            return;
+        }
+        if self.st.is_none() && self.thread.rounds.is_empty() {
+            self.notice = Some(("No workflow thread yet.".into(), c(MUTED), Instant::now()));
+            return;
+        }
+        self.chat_open = false;
+        self.view = View::Workflow;
+        self.focus = Focus::Thread;
+        self.fix_sel();
+    }
+
+    /// Keeps the selection on an open card that isn't being settled.
+    fn fix_sel(&mut self) {
+        let ok = |n: usize| self.thread.open().and_then(|r| r.card(n)).is_some_and(|c| c.is_open()) && !self.is_settling(n);
+        if !ok(self.thread_sel) {
+            self.thread_sel = self.thread.open().and_then(|r| r.open_cards().map(|c| c.n).find(|n| !self.is_settling(*n))).unwrap_or(0);
+        }
+    }
+
+    fn is_settling(&self, n: usize) -> bool {
+        self.thread.open().is_some_and(|r| self.settling.iter().any(|(id, c)| *id == r.id && *c == n))
+    }
+
+    /// `Tab`/`Shift-Tab`: the next or previous open card.
+    fn next_card(&mut self, forward: bool) {
+        let Some(r) = self.thread.open() else { return };
+        let open: Vec<usize> = r.open_cards().map(|c| c.n).filter(|n| !self.is_settling(*n)).collect();
+        if open.is_empty() {
+            return;
+        }
+        let at = open.iter().position(|n| *n == self.thread_sel);
+        let i = match (at, forward) {
+            (Some(i), true) => (i + 1) % open.len(),
+            (Some(i), false) => (i + open.len() - 1) % open.len(),
+            (None, _) => 0,
+        };
+        self.thread_sel = open[i];
+    }
+
+    /// The discussion agent running now.
+    fn discussing(&self) -> Option<&AgentPane> {
+        self.agents.iter().rev().find(|a| a.ended.is_none() && a.label.contains("-discuss-") && !self.stopping.contains(&a.label))
+    }
+
+    fn answering(&self) -> bool {
+        self.said || self.discussing().is_some()
+    }
+
+    fn thread_note(&mut self, text: String) {
+        self.notice = Some((text, c(WARN), Instant::now()));
+    }
+
+    fn thread_key(&mut self, k: KeyEvent) {
+        if self.card_key(k) {
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc if self.thread_edit.is_some() => {
+                self.thread_edit = None;
+                self.thread_draft.clear();
+            }
+            KeyCode::Esc => self.focus = Focus::Agent,
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => self.thread_draft.push('\n'),
+            KeyCode::Enter => self.thread_enter(),
+            KeyCode::Tab => self.next_card(true),
+            KeyCode::BackTab => self.next_card(false),
+            KeyCode::Backspace => {
+                self.thread_draft.pop();
+            }
+            KeyCode::Char(ch) if !ctrl => self.thread_draft.push(ch),
+            KeyCode::Up => self.thread_scroll += 1,
+            KeyCode::Down => self.thread_scroll = self.thread_scroll.saturating_sub(1),
+            KeyCode::PageUp => self.thread_scroll += 15,
+            KeyCode::PageDown => self.thread_scroll = self.thread_scroll.saturating_sub(15),
+            KeyCode::End => self.thread_scroll = 0,
+            _ => {}
+        }
+    }
+
+    /// `Enter` in the thread: settle the card being answered, or say it to
+    /// the discussion agent.
+    fn thread_enter(&mut self) {
+        let text = self.thread_draft.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(id) = self.thread.open().map(|r| r.id.clone()) else {
+            return self.thread_note("Nothing waits on you.".into());
+        };
+        if let Some(e) = self.thread_edit.take() {
+            self.thread_draft.clear();
+            return self.send_settle(id, e.card, e.pick, text, How::Own);
+        }
+        if self.answering() {
+            let agent = self.discussing().map(|a| a.agent.clone()).unwrap_or_else(|| "The agent".into());
+            return self.thread_note(format!("{agent} is still answering; send this when it's done."));
+        }
+        let _ = self.thread_tx.send(ThreadEvent::Say { round: id, text });
+        self.said = true;
+        self.thread_draft.clear();
+        self.thread_scroll = 0;
+    }
+
+    fn send_settle(&mut self, round: String, card: usize, pick: Option<usize>, text: String, how: How) {
+        let _ = self.thread_tx.send(ThreadEvent::Settle { round: round.clone(), card, pick, text, how });
+        self.settling.push((round, card));
+        self.fix_sel();
+    }
+
+    /// The selected open card, with its round.
+    fn sel_card(&self) -> Option<(&Round, usize)> {
+        let r = self.thread.open()?;
+        let c = r.card(self.thread_sel).filter(|c| c.is_open())?;
+        (!self.is_settling(c.n)).then_some((r, c.n))
+    }
+
+    /// `Alt-1..9`, `Alt-Y`, `Alt-E` on the selected card; false for any
+    /// other key.
+    fn card_key(&mut self, k: KeyEvent) -> bool {
+        if !k.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        match k.code {
+            KeyCode::Char(ch @ '1'..='9') => self.answer_card(ch as usize - '1' as usize),
+            KeyCode::Char('y' | 'Y') => self.accept_proposal(),
+            KeyCode::Char('e' | 'E') => self.own_answer(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `Alt-N`: option N. An option that needs words takes the discussion
+    /// when there is one, else opens the input with its prompt (T5).
+    fn answer_card(&mut self, i: usize) {
+        let Some((r, n)) = self.sel_card() else { return self.thread_note("Nothing waits on you.".into()) };
+        let c = r.card(n).unwrap();
+        let Some(o) = c.options.get(i) else {
+            return self.thread_note(format!("Card {n} has no option {}.", i + 1));
+        };
+        let (id, value, words, discussed, user) = (r.id.clone(), o.value.clone(), o.words.clone(), r.discussed(), r.user_words());
+        match words {
+            Some(_) if discussed => self.send_settle(id, n, Some(i), user, How::Discussion),
+            Some(prompt) => {
+                self.thread_edit = Some(Edit { card: n, pick: Some(i), title: prompt });
+                self.thread_draft.clear();
+                self.focus = Focus::Thread;
+            }
+            None => self.send_settle(id, n, Some(i), value, How::Pick),
+        }
+    }
+
+    /// `Alt-Y`: the discussion agent's latest proposal for the card.
+    fn accept_proposal(&mut self) {
+        let Some((r, n)) = self.sel_card() else { return self.thread_note("Nothing waits on you.".into()) };
+        let Some(p) = r.proposal(n).cloned() else { return self.thread_note(format!("No proposal for card {n} yet.")) };
+        let id = r.id.clone();
+        self.send_settle(id, n, p.option, p.answer, How::Proposal);
+    }
+
+    /// `Alt-E`: the user's own answer to a question, pre-filled with the
+    /// proposal if there is one.
+    fn own_answer(&mut self) {
+        let Some((r, n)) = self.sel_card() else { return self.thread_note("Nothing waits on you.".into()) };
+        if !matches!(r.card(n).unwrap().kind, CardKind::Ask(_)) {
+            return self.thread_note(format!("Card {n} takes one of its options: Alt-1..9."));
+        }
+        self.thread_draft = r.proposal(n).map(|p| p.answer.clone()).unwrap_or_default();
+        self.thread_edit = Some(Edit { card: n, pick: None, title: format!("Answer for card {n}") });
+        self.focus = Focus::Thread;
+    }
+
+    /// The header badge while a round is open.
+    fn waiting_badge(&self) -> Option<String> {
+        let r = self.thread.open()?;
+        Some(match r.kind {
+            RoundKind::Asks => format!("⏸ waiting on you · {} asks {}", r.step, r.open_cards().count()),
+            RoundKind::Choice => format!("⏸ waiting on you · {}", r.cards.first().map(|c| c.title.as_str()).unwrap_or("")),
+        })
+    }
+
+    /// The footer's right side while a round is open.
+    fn waiting_footer(&self) -> Option<String> {
+        let r = self.thread.open()?;
+        let approval = r.cards.iter().any(|c| c.title.ends_with("approve?"));
+        Some(match r.kind {
+            RoundKind::Asks => format!("◆ {} waits on {} answers", r.step, r.open_cards().count()),
+            RoundKind::Choice if approval => format!("◆ {} waits for approval", r.step),
+            RoundKind::Choice => format!("◆ {} waits on you", r.step),
+        })
     }
 
     // --------------------------------------------------------------- history
@@ -1020,6 +1347,7 @@ impl App {
                 match hit {
                     Some((Region::Agent(_), _)) => self.focus = Focus::Agent,
                     Some((Region::Tabs, _)) => self.focus = Focus::Tabs,
+                    Some((Region::Thread, _)) => self.focus = Focus::Thread,
                     Some((Region::Pipeline, rect)) => self.click_pipeline(rect, at.y),
                     _ => {}
                 }
@@ -1072,6 +1400,7 @@ impl App {
         match region {
             Region::Agent(_) => back(&mut self.agent_scroll),
             Region::Chat => back(&mut self.chat_scroll),
+            Region::Thread => back(&mut self.thread_scroll),
             Region::Pipeline => {}
             Region::Tabs => self.tab_scroll = if up { self.tab_scroll.saturating_sub(WHEEL) } else { (self.tab_scroll + WHEEL).min(self.tab_max.get()) },
             Region::Dialog => {
@@ -1142,6 +1471,8 @@ impl App {
             self.draw_agents(f, agent);
             if self.chat_open {
                 self.draw_chat(f, tabs, true);
+            } else if self.thread_in_pane() {
+                self.draw_thread(f, tabs);
             } else {
                 self.draw_tabs(f, tabs);
             }
@@ -1190,7 +1521,7 @@ impl App {
     }
 
     fn waiting(&self) -> bool {
-        matches!(self.overlay, Overlay::Modal(_))
+        matches!(self.overlay, Overlay::Modal(_)) || self.thread.open().is_some()
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
@@ -1228,6 +1559,10 @@ impl App {
         top.push(Span::from(right).fg(c(MUTED)));
         let mut second = vec![Span::from(" ")];
         second.extend(meta);
+        if let Some(badge) = self.waiting_badge() {
+            second.push(Span::from("  "));
+            second.push(Span::from(format!(" {badge} ")).fg(c(INK)).bg(c(WARN)).bold());
+        }
         f.render_widget(Paragraph::new(vec![Line::from(top), Line::from(second)]), area);
     }
 
@@ -1239,15 +1574,26 @@ impl App {
         let inner = block.inner(area);
         self.region(Region::Pipeline, inner);
         let mut lines = vec![Line::from("")];
+        let open = self.thread.open();
         for (label, status, indent, key) in pipeline(self.st.as_ref()) {
             let picked = key.is_some() && key == cursor;
+            // The row a round waits on turns sand (T6 UI).
+            let asking = open.filter(|r| key.as_deref() == Some(r.row.as_str()));
+            let label = match asking {
+                Some(r) if r.kind == RoundKind::Asks => format!("{label} · {} asks", r.open_cards().count()),
+                Some(r) if r.cards.iter().any(|c| c.title.ends_with("approve?")) => format!("{label} · approve?"),
+                Some(_) => format!("{label} · waiting"),
+                None => label,
+            };
             let (icon, style) = match status {
+                _ if asking.is_some() => ("◆".to_string(), Style::new().fg(c(WARN)).bold()),
                 Status::Done => ("✓".to_string(), Style::new().fg(c(OK))),
                 Status::Active if self.waiting() => ("⏸".to_string(), Style::new().fg(c(WARN)).bold()),
                 Status::Active => (self.spinner().to_string(), Style::new().fg(c(INFO)).bold()),
                 Status::Pending => ("○".to_string(), Style::new().fg(c(MUTED))),
             };
             let label_style = match status {
+                _ if asking.is_some() => Style::new().fg(c(WARN)).bold(),
                 Status::Pending => Style::new().fg(c(MUTED)),
                 Status::Active => Style::new().bold(),
                 Status::Done => Style::new(),
@@ -1270,9 +1616,21 @@ impl App {
             }
             lines.push(line);
         }
-        if self.waiting() {
+        if matches!(self.overlay, Overlay::Modal(_)) {
             lines.push(Line::from(""));
             lines.push(Line::from(" ⏸ waiting for you".fg(c(WARN)).bold()));
+        }
+        if self.st.is_some() || !self.thread.rounds.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(" thread".fg(c(MUTED))));
+            match open {
+                Some(r) => lines.push(Line::from(format!(" ● {} open", r.open_cards().count()).fg(c(WARN)).bold())),
+                None => lines.push(Line::from(" no open questions".fg(c(MUTED)))),
+            }
+            let said = open.map(|r| r.messages.iter().filter(|m| m.who != Who::Note).count()).unwrap_or(0);
+            if said > 0 {
+                lines.push(Line::from(format!(" {said} message{}", if said == 1 { "" } else { "s" }).fg(c(MUTED))));
+            }
         }
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -1522,7 +1880,22 @@ impl App {
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
+        let open = self.thread.open().is_some();
         let keys: &[(&str, &str)] = match &self.overlay {
+            Overlay::None if self.view == View::Workflow && !self.chat_open && self.focus == Focus::Thread => match &self.thread_edit {
+                Some(_) => &[("Enter", "settle"), ("Shift-Enter", "new line"), ("Esc", "cancel"), ("Ctrl-C", "pause")],
+                None if open => &[
+                    ("Enter", "send"),
+                    ("Shift-Enter", "new line"),
+                    ("Alt-1..9", "answer"),
+                    ("Tab", "next card"),
+                    ("Alt-Y", "accept"),
+                    ("Alt-E", "own answer"),
+                    ("Esc", "output"),
+                    ("Ctrl-C", "pause"),
+                ],
+                None => &[("↑↓ PgUp PgDn", "scroll"), ("Esc", "output"), ("Ctrl-T", "back"), ("Ctrl-C", "stop/quit")],
+            },
             Overlay::Modal(m) if m.input.is_some() => match m.req {
                 Request::Multiline { .. } => &[("type", ""), ("Enter", "new line"), ("Ctrl-S", "submit"), ("Esc", "back")],
                 _ => &[("type", ""), ("Enter", "submit"), ("Esc", "back")],
@@ -1560,19 +1933,193 @@ impl App {
             _ if self.focus == Focus::Pipeline => &[("↑↓", "step"), ("Tab/←→", "tabs"), ("f", "focus"), ("PgUp PgDn", "scroll"), ("Esc", "agent"), ("Ctrl-C", "stop/quit"), ("q", "quit")],
             _ => &[("Tab/←→", "tabs"), ("f", "focus"), ("↑↓ PgUp PgDn", "scroll"), ("End", "follow"), ("Ctrl-C", "stop/quit"), ("q", "quit")],
         };
+        let mut keys = keys.to_vec();
+        // A round is open: say where it is, wherever the user is.
+        if open && matches!(self.overlay, Overlay::None) && self.focus != Focus::Thread {
+            keys.insert(0, ("Ctrl-T", "thread"));
+        }
         let mut spans = vec![Span::from(" ")];
         for (k, d) in keys {
             spans.push(Span::from(format!(" {k} ")).fg(c(SOFT)).bg(c(CHIP)));
             spans.push(Span::from(format!(" {d}  ")).fg(c(MUTED)));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), area);
-        if let Some((text, color, at)) = &self.notice
-            && at.elapsed() < NOTICE
-        {
+        let right = match &self.notice {
+            Some((text, color, at)) if at.elapsed() < NOTICE => Some((text.clone(), *color)),
+            _ => self.waiting_footer().map(|t| (t, c(WARN))),
+        };
+        if let Some((text, color)) = right {
             let text = format!(" {text} ");
             let w = (text.chars().count() as u16).min(area.width);
-            f.render_widget(Paragraph::new(text.fg(*color)), Rect { x: area.right() - w, width: w, ..area });
+            f.render_widget(Paragraph::new(text.fg(color)), Rect { x: area.right() - w, width: w, ..area });
         }
+    }
+
+    /// The workflow thread in the bottom pane: every round's cards and
+    /// messages, and the input box while a round is open.
+    fn draw_thread(&self, f: &mut Frame, area: Rect) {
+        let focused = self.focus == Focus::Thread;
+        let open = self.thread.open();
+        let n_open = open.map(|r| r.open_cards().count()).unwrap_or(0);
+        let slug = self.st.as_ref().map(|s| s.slug.as_str()).unwrap_or("");
+        let border = if focused {
+            self.accent
+        } else if open.is_some() {
+            c(WARN)
+        } else {
+            c(MUTED)
+        };
+        let input_w = area.width.saturating_sub(6) as usize;
+        let mut input_lines: Vec<String> = if self.thread_draft.is_empty() && self.thread_edit.is_none() {
+            vec![format!("{}Ask about it, or pick an answer…", if focused { "▏" } else { "" })]
+        } else {
+            format!("{}{}", self.thread_draft, if focused { "▏" } else { "" }).split('\n').flat_map(|l| wrap(l, input_w)).collect()
+        };
+        if input_lines.len() > 3 {
+            input_lines.drain(..input_lines.len() - 3);
+        }
+        let input_h = if open.is_some() { input_lines.len() as u16 + 2 } else { 0 };
+        let [conv, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(input_h)]).areas(area);
+
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(border))
+            .title(Line::from(format!(" Workflow thread · {slug} · {n_open} open ")).fg(border).bold());
+        let inner = block.inner(conv).inner(Margin { horizontal: 1, vertical: 0 });
+        self.region(Region::Thread, inner);
+        f.render_widget(block, conv);
+        let width = (inner.width as usize).min(CHAT_MAX_WIDTH);
+        let rows = self.thread_rows(width);
+        let height = inner.height as usize;
+        f.render_widget(Paragraph::new(tail(&rows, height, self.thread_scroll).to_vec()), inner);
+        let top = rows.len().saturating_sub(height).saturating_sub(self.thread_scroll);
+        scrollbar(f, border_column(conv, inner), rows.len(), top, border, focused);
+
+        if open.is_none() {
+            return;
+        }
+        let title = match &self.thread_edit {
+            Some(e) => format!(" {} ", e.title),
+            None => " Message ".to_string(),
+        };
+        let hint = match self.discussing() {
+            Some(a) => format!(" {} is answering… ", a.agent),
+            None if self.said => " sent… ".to_string(),
+            None => " Enter send · Alt-1..9 answer ".to_string(),
+        };
+        let placeholder = self.thread_draft.is_empty() && self.thread_edit.is_none();
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(if focused { self.accent } else { c(MUTED) }))
+            .title(title)
+            .title(Line::from(hint).right_aligned().fg(c(MUTED)))
+            .padding(Padding::horizontal(1));
+        let text = Paragraph::new(input_lines.join("\n")).block(block);
+        f.render_widget(if placeholder { text.fg(c(MUTED)) } else { text }, input);
+    }
+
+    /// The thread as rows `width` columns wide.
+    fn thread_rows(&self, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(c(MUTED));
+        let w = width.saturating_sub(2).max(1);
+        let mut rows: Vec<Line<'static>> = vec![];
+        let clock = |at: &str| at.get(at.len().saturating_sub(5)..).unwrap_or("").to_string();
+        for r in &self.thread.rounds {
+            if !rows.is_empty() {
+                rows.push(Line::default());
+            }
+            rows.push(Line::styled(format!("── {} · r{}p{} ──", r.step, r.round, r.pass), muted));
+            let total = r.cards.len();
+            for card in &r.cards {
+                let k = card.n;
+                match &card.settled {
+                    Some(s) => {
+                        let bar = Span::styled("▍", Style::new().fg(c(OK)));
+                        rows.push(Line::from(vec![bar.clone(), Span::styled(format!("✓ settled · {} · {k} of {total}", card.title), Style::new().fg(c(OK)))]));
+                        for (i, l) in wrap(&s.text.replace('\n', " "), w.saturating_sub(2)).into_iter().enumerate() {
+                            rows.push(Line::from(vec![bar.clone(), Span::from(format!("{}{l}", if i == 0 { "→ " } else { "  " }))]));
+                        }
+                    }
+                    None => {
+                        let bar = Span::styled("▍", Style::new().fg(c(WARN)));
+                        let selected = r.is_open() && k == self.thread_sel;
+                        let mut head = format!("◆ {} · {k} of {total} · {}", card.title, clock(&r.opened));
+                        if self.settling.iter().any(|(id, n)| *id == r.id && *n == k) {
+                            head.push_str(" · settling…");
+                        }
+                        if !r.is_open() {
+                            head.push_str(" · not settled");
+                        }
+                        let style = if selected { Style::new().fg(c(WARN)).bg(c(CHIP)).bold() } else { Style::new().fg(c(WARN)).bold() };
+                        rows.push(Line::from(vec![bar.clone(), Span::styled(head, style)]));
+                        if !r.is_open() {
+                            continue;
+                        }
+                        for l in card.body.lines() {
+                            for wl in wrap(l, w) {
+                                rows.push(Line::from(vec![bar.clone(), Span::from(wl)]));
+                            }
+                        }
+                        for (i, o) in card.options.iter().enumerate() {
+                            let rec = card.recommended == Some(i);
+                            let chip = if rec { Style::new().fg(c(INK)).bg(c(WARN)) } else { Style::new().fg(c(SOFT)).bg(c(CHIP)) };
+                            let mut spans = vec![bar.clone(), Span::styled(format!(" {} ", i + 1), chip), Span::from(format!(" {}", o.label))];
+                            if rec {
+                                spans.push(Span::styled("  recommended", Style::new().fg(c(WARN))));
+                            }
+                            if o.words.is_some() {
+                                spans.push(Span::styled("  (your words)", muted));
+                            }
+                            rows.push(Line::from(spans));
+                        }
+                    }
+                }
+            }
+            for m in &r.messages {
+                match &m.who {
+                    Who::You => {
+                        rows.push(Line::default());
+                        rows.push(Line::from(vec![Span::styled("you", Style::new().fg(self.accent).bold()), Span::styled(format!(" · {}", clock(&m.at)), muted)]));
+                        for l in m.text.lines() {
+                            rows.extend(wrap(l, w).into_iter().map(|t| Line::from(format!("  {t}"))));
+                        }
+                    }
+                    Who::Agent(a) => {
+                        rows.push(Line::default());
+                        rows.push(Line::from(vec![Span::styled(a.clone(), Style::new().fg(c(INFO)).bold()), Span::styled(format!(" · read-only · {}", clock(&m.at)), muted)]));
+                        rows.extend(markdown_rows(&strip_ansi(&m.text), w));
+                        for p in &m.proposals {
+                            let live = r.is_open() && r.card(p.card).is_some_and(|c| c.is_open());
+                            let style = if live { Style::new().fg(c(WARN)) } else { muted };
+                            let mut spans = vec![Span::styled(format!("  Settle {} on: {}", p.card, p.answer.replace('\n', " ")), style)];
+                            if live {
+                                spans.push(Span::styled("   Alt-Y accept  Alt-E edit", muted));
+                            }
+                            rows.push(Line::from(spans));
+                        }
+                    }
+                    Who::Note => {
+                        for l in wrap(&strip_ansi(&m.text), w) {
+                            rows.push(Line::styled(format!("· {l}"), Style::new().fg(c(SOFT))));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(a) = self.discussing() {
+            rows.push(Line::default());
+            rows.push(Line::styled(format!("{} {} is answering · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
+            for l in a.lines.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
+                rows.extend(wrap(l, w.saturating_sub(4)).into_iter().map(|t| Line::from(vec![Span::styled("  │ ", muted), Span::styled(t, muted)])));
+            }
+        }
+        if self.thread.open().is_none() {
+            if !rows.is_empty() {
+                rows.push(Line::default());
+            }
+            rows.push(Line::styled("Nothing waits on you.", muted));
+        }
+        rows
     }
 
     // ------------------------------------------------------------------ chat
@@ -1605,6 +2152,9 @@ impl App {
                 lines.push(Line::from(format!(" {}", st.slug)));
                 lines.push(Line::styled(format!(" {} · pass {}", st.position(), st.build_pass), dim));
                 lines.push(Line::styled(" Ctrl-W to watch", dim));
+                if self.thread.open().is_some() {
+                    lines.push(Line::from(" ◆ waiting on you · Ctrl-T".fg(c(WARN)).bold()));
+                }
             }
             Some(st) => {
                 lines.push(Line::styled(" last workflow", dim));
@@ -2685,6 +3235,253 @@ mod render_tests {
         for needle in ["scarn", "Archived items should leave", "build loop · pass 2", "r1p2-review-pass", "codex", "⚙ Read src/items/api.rs", "1 Criteria & proof", "$0.42 · 1.24M tok"] {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
+    }
+
+    // ------------------------------------------------- the workflow thread
+
+    use crate::thread::{Card, Message, Proposal, Settled};
+
+    /// Design's two questions, open, as the engine sends them.
+    fn asks_round() -> Thread {
+        let ask = |q: &str, o: &[&str], rec: &str| Ask { question: q.into(), options: o.iter().map(|s| s.to_string()).collect(), recommendation: Some(rec.into()) };
+        let mut cards = vec![
+            Card::ask("design", &ask("Should archived items still be reachable by direct link?", &["Yes, read-only", "No, return 404"], "Yes, read-only")),
+            Card::ask("design", &ask("Soft-delete column or separate archive table?", &["Column archived_at", "Table items_archive"], "Column archived_at")),
+        ];
+        for (i, c) in cards.iter_mut().enumerate() {
+            c.n = i + 1;
+        }
+        let round = Round { id: "r1p0-design-1".into(), step: "design".into(), row: "design".into(), round: 1, kind: RoundKind::Asks, opened: "2026-12-03 14:02".into(), cards, ..Default::default() };
+        Thread { rounds: vec![round], ..Default::default() }
+    }
+
+    /// The populated screen with design's questions open; what the thread's
+    /// keys send is readable from the receiver.
+    fn thread_app() -> (App, Receiver<ThreadEvent>) {
+        let mut app = populated();
+        // The step title's notice would take the footer's right side.
+        app.notice = None;
+        let (tx, rx) = mpsc::channel();
+        app.thread_tx = tx;
+        app.msg(Msg::Thread(Box::new(asks_round())));
+        (app, rx)
+    }
+
+    fn alt(app: &mut App, ch: char) {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn questions_arrive_as_cards_without_a_dialog_or_a_focus_change() {
+        let mut app = populated();
+        app.notice = None;
+        app.tab = 1;
+        let before = (app.view, app.focus, app.tab);
+        app.msg(Msg::Thread(Box::new(asks_round())));
+        assert!(matches!(app.overlay, Overlay::None), "no dialog");
+        assert_eq!((app.view, app.focus, app.tab), before);
+        let s = screen(&app, 140, 40);
+        if std::env::var_os("SCARN_SHOW").is_some() {
+            println!("{s}");
+        }
+        for needle in [
+            "Workflow thread · archive-items · 2 open",
+            "reachable by direct link?",
+            "Soft-delete column or separate archive table?",
+            "⏸ waiting on you · design asks 2",
+            "◆ design ✋  · 2 asks",
+            "● 2 open",
+            "◆ design waits on 2 answers",
+            "Ctrl-T  thread",
+            "Ask about it, or pick an answer…",
+        ] {
+            assert!(s.contains(needle), "missing {needle:?}\n{s}");
+        }
+        // Settled: everything that said it waits goes away.
+        let mut t = asks_round();
+        for c in &mut t.rounds[0].cards {
+            c.settled = Some(Settled { pick: Some(0), text: c.options[0].value.clone(), ..Default::default() });
+        }
+        t.rounds[0].closed = Some(crate::thread::Closed::Settled);
+        app.msg(Msg::Thread(Box::new(t)));
+        let s = screen(&app, 140, 40);
+        for gone in ["waiting on you", "2 asks", "waits on", "● 2 open", "Ctrl-T  thread"] {
+            assert!(!s.contains(gone), "still shows {gone:?}\n{s}");
+        }
+        assert!(s.contains("no open questions"), "{s}");
+    }
+
+    #[test]
+    fn ctrl_t_tab_and_alt_n_answer_the_selected_card() {
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!((app.view, app.focus), (View::Workflow, Focus::Thread));
+        assert_eq!(app.thread_sel, 1);
+        let s = screen(&app, 200, 40);
+        for hint in ["Enter  send", "Alt-1..9  answer", "Tab  next card", "Alt-Y  accept", "Alt-E  own answer", "Esc  output", "Ctrl-C  pause"] {
+            assert!(s.contains(hint), "footer misses {hint:?}\n{s}");
+        }
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.thread_sel, 2);
+        alt(&mut app, '2');
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(ev, ThreadEvent::Settle { round: "r1p0-design-1".into(), card: 2, pick: Some(1), text: "Table items_archive".into(), how: How::Pick });
+        assert_eq!(app.thread_sel, 1, "the next open card is selected");
+        // No such option: nothing is sent, a notice says so.
+        alt(&mut app, '9');
+        assert!(rx.try_recv().is_err());
+        assert!(app.notice.as_ref().is_some_and(|n| n.0.contains("no option 9")), "{:?}", app.notice);
+        // Ctrl-T again: back to the output. From the chat view too.
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::Agent);
+        app.chat_mode = true;
+        app.view = View::Chat;
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!((app.view, app.focus), (View::Workflow, Focus::Thread));
+    }
+
+    #[test]
+    fn enter_talks_alt_y_accepts_and_alt_e_writes_an_own_answer() {
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "what about shared links?");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Say { round: "r1p0-design-1".into(), text: "what about shared links?".into() });
+        // While it answers, Enter holds the text with a note.
+        start(&mut app, "r1p0-design-discuss-1", "claude");
+        type_in(&mut app, "and banners?");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.thread_draft, "and banners?");
+        assert!(app.notice.as_ref().is_some_and(|n| n.0 == "claude is still answering; send this when it's done."));
+        end(&mut app, "r1p0-design-discuss-1");
+        app.thread_draft.clear();
+        // The reply proposes an answer for card 1.
+        let mut t = asks_round();
+        t.rounds[0].messages = vec![
+            Message { who: Who::You, text: "what about shared links?".into(), ..Default::default() },
+            Message { who: Who::Agent("claude".into()), text: "They keep working.".into(), proposals: vec![Proposal { card: 1, option: Some(0), answer: "Yes, read-only, with a banner".into() }], ..Default::default() },
+        ];
+        app.msg(Msg::Thread(Box::new(t)));
+        assert!(screen(&app, 140, 40).contains("Settle 1 on: Yes, read-only, with a banner"));
+        // Alt-E: pre-filled, Esc cancels without settling.
+        alt(&mut app, 'e');
+        assert_eq!(app.thread_draft, "Yes, read-only, with a banner");
+        assert!(screen(&app, 140, 40).contains("Answer for card 1"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.thread_edit.is_none() && rx.try_recv().is_err());
+        // Alt-Y takes the proposal's answer.
+        alt(&mut app, 'y');
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-1".into(), card: 1, pick: Some(0), text: "Yes, read-only, with a banner".into(), how: How::Proposal });
+        // Alt-E on card 2, typed, Enter settles with the text.
+        alt(&mut app, 'e');
+        type_in(&mut app, "a column");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-1".into(), card: 2, pick: None, text: "a column".into(), how: How::Own });
+    }
+
+    #[test]
+    fn a_gate_option_that_needs_words_takes_the_discussion_or_opens_the_input() {
+        let gate = |messages: Vec<Message>| {
+            let mut c = Card::choose("Design: approve?", "Doc: docs/x.md", &["Approve", "Give feedback and revise", "Pause"], &[(1, "What should change?")]);
+            c.n = 1;
+            Thread { rounds: vec![Round { id: "r1p0-design-2".into(), step: "design".into(), row: "design".into(), kind: RoundKind::Choice, cards: vec![c], messages, ..Default::default() }], ..Default::default() }
+        };
+        let (mut app, rx) = thread_app();
+        app.msg(Msg::Thread(Box::new(gate(vec![]))));
+        let s = screen(&app, 140, 40);
+        assert!(s.contains("⏸ waiting on you · Design: approve?") && s.contains("◆ design ✋  · approve?") && s.contains("◆ design waits for approval"), "{s}");
+        alt(&mut app, '2');
+        assert!(rx.try_recv().is_err(), "nothing said yet: the input opens");
+        assert_eq!(app.thread_edit.as_ref().map(|e| e.title.as_str()), Some("What should change?"));
+        type_in(&mut app, "shorter");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-2".into(), card: 1, pick: Some(1), text: "shorter".into(), how: How::Own });
+
+        let (mut app, rx) = thread_app();
+        let said = vec![Message { who: Who::You, text: "drop the table".into(), ..Default::default() }];
+        app.msg(Msg::Thread(Box::new(gate(said))));
+        alt(&mut app, '2');
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-2".into(), card: 1, pick: Some(1), text: "drop the table".into(), how: How::Discussion });
+    }
+
+    #[test]
+    fn tab_and_shift_tab_skip_settled_cards_which_show_their_full_answer() {
+        let (mut app, rx) = thread_app();
+        // Three questions; the middle one is already settled with a proposal.
+        let mut t = asks_round();
+        let mut third = Card::ask("design", &Ask { question: "Keep a banner on archived pages?".into(), options: vec!["Yes".into(), "No".into()], recommendation: None });
+        third.n = 3;
+        t.rounds[0].cards.push(third);
+        t.rounds[0].cards[1].settled = Some(Settled { pick: Some(1), text: "Table items_archive, kept apart from items".into(), how: How::Proposal, ..Default::default() });
+        app.msg(Msg::Thread(Box::new(t)));
+        // From the chat pane, Ctrl-T closes it and focuses the thread.
+        app.chat_mode = true;
+        app.chat_open = true;
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!((app.view, app.focus, app.chat_open), (View::Workflow, Focus::Thread, false));
+        assert_eq!(app.thread_sel, 1);
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.thread_sel, 3, "card 2 is settled: skipped");
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.thread_sel, 1);
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.thread_sel, 3, "wraps round, still skipping card 2");
+        let s = screen(&app, 140, 50);
+        assert!(s.contains("✓ settled · design asks · 2 of 3"), "{s}");
+        assert!(s.contains("→ Table items_archive, kept apart from items"), "the full answer, not its number\n{s}");
+        assert!(s.contains("Workflow thread · archive-items · 2 open"), "{s}");
+        // Alt-N on card 3 sends that option's text.
+        alt(&mut app, '1');
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-1".into(), card: 3, pick: Some(0), text: "Yes".into(), how: How::Pick });
+    }
+
+    #[test]
+    fn alt_n_on_a_gate_card_sends_the_option() {
+        let mut c = Card::choose("Design: approve?", "Doc: docs/x.md", &["Approve", "Give feedback and revise", "Pause"], &[(1, "What should change?")]);
+        c.n = 1;
+        let t = Thread { rounds: vec![Round { id: "r1p0-design-2".into(), step: "design".into(), row: "design".into(), kind: RoundKind::Choice, cards: vec![c], ..Default::default() }], ..Default::default() };
+        let (mut app, rx) = thread_app();
+        app.msg(Msg::Thread(Box::new(t)));
+        assert!(matches!(app.overlay, Overlay::None), "a gate is no dialog");
+        alt(&mut app, '3');
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Settle { round: "r1p0-design-2".into(), card: 1, pick: Some(2), text: "Pause".into(), how: How::Pick });
+    }
+
+    #[test]
+    fn ctrl_c_with_cards_open_stops_a_discussion_first_then_pauses() {
+        let (mut app, rx) = thread_app();
+        let stops = record_stops(&mut app);
+        // The review step in `populated` has ended; a discussion runs.
+        end(&mut app, "r1p2-review-pass");
+        start(&mut app, "r1p0-design-discuss-1", "claude");
+        ctrl_c(&mut app);
+        assert_eq!(*stops.borrow(), [Kind::Workflow]);
+        assert!(rx.try_recv().is_err(), "only the discussion stops");
+        end(&mut app, "r1p0-design-discuss-1");
+        ctrl_c(&mut app);
+        assert_eq!(rx.try_recv().unwrap(), ThreadEvent::Pause);
+        assert!(matches!(app.overlay, Overlay::None), "no quit dialog");
+    }
+
+    #[test]
+    fn a_paused_works_round_doesnt_outlive_the_workflow_in_the_chat() {
+        let (mut app, chat_rx) = chat_and_workflow();
+        let (tx, rx) = mpsc::channel();
+        app.thread_tx = tx;
+        app.msg(Msg::Thread(Box::new(asks_round())));
+        let stops = record_stops(&mut app);
+        // The user paused; the round stays open in thread.json, the workflow ends.
+        app.msg(Msg::Workflow(false));
+        app.notice = None;
+        let s = screen(&app, 160, 30);
+        for gone in ["waiting on you", "waits on", "Ctrl-T  thread"] {
+            assert!(!s.contains(gone), "still shows {gone:?}\n{s}");
+        }
+        ctrl_c(&mut app);
+        assert!(rx.try_recv().is_err(), "no stray Pause for the next work");
+        assert!(stops.borrow().is_empty());
+        assert_eq!(chat_rx.try_recv().unwrap(), "/quit", "Ctrl-C leaves the idle chat");
     }
 
     #[test]

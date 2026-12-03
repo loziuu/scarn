@@ -16,6 +16,7 @@ use crate::agent::Usage;
 use crate::config::{UiConfig, UiMode};
 use crate::results::Ask;
 use crate::state::State;
+use crate::thread::{CardKind, How, Thread, ThreadEvent};
 
 // The simple UI's colours: the soft tones of `theme` from the 256 colours,
 // which every terminal has.
@@ -83,6 +84,47 @@ pub trait Frontend: Send + Sync {
     fn side_chat(&self) -> bool;
     /// Leave without waiting for a key.
     fn close(&self, outcome: &str);
+
+    /// The work's thread changed (`docs/workflow-thread.md`). Only the
+    /// dashboard shows it.
+    fn thread(&self, _: &Thread) {}
+    /// Waits for the user to act on the thread's open round. By default the
+    /// first open card is answered with the dialog it was before the thread
+    /// (T2), so the simple UI makes the same calls in the same order.
+    fn settle(&self, t: &Thread) -> Result<ThreadEvent> {
+        settle_with_dialogs(self, t)
+    }
+}
+
+/// `Frontend::settle`'s default: one dialog for the first open card, then
+/// the text prompt if the option picked needs the user's words.
+pub fn settle_with_dialogs<F: Frontend + ?Sized>(fe: &F, t: &Thread) -> Result<ThreadEvent> {
+    let r = t.open().ok_or_else(|| anyhow!("no open round to settle"))?;
+    let c = r.open_cards().next().ok_or_else(|| anyhow!("round {} has nothing open", r.id))?;
+    let settle = |pick: Option<usize>, text: String, how: How| ThreadEvent::Settle { round: r.id.clone(), card: c.n, pick, text, how };
+    let i = match &c.kind {
+        CardKind::Ask(ask) => {
+            let text = fe.question(&r.step, ask)?;
+            let pick = c.options.iter().position(|o| o.value == text);
+            return Ok(settle(pick, text, if pick.is_some() { How::Pick } else { How::Own }));
+        }
+        CardKind::Choose => {
+            let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
+            fe.choose(&c.title, &c.body, &labels)?
+        }
+        CardKind::Confirm => {
+            if fe.confirm(&c.title, &c.body)? {
+                0
+            } else {
+                1
+            }
+        }
+    };
+    let o = c.options.get(i).ok_or_else(|| anyhow!("{}: no option {i}", c.title))?;
+    Ok(match &o.words {
+        Some(prompt) => settle(Some(i), fe.multiline(prompt)?, How::Own),
+        None => settle(Some(i), o.value.clone(), How::Pick),
+    })
 }
 
 static FRONTEND: OnceLock<Box<dyn Frontend>> = OnceLock::new();
@@ -159,12 +201,6 @@ pub fn confirm_in(title: &str, body: &str) -> Result<bool> {
 pub fn ask(prompt: &str) -> Result<String> {
     fe().input(prompt)
 }
-pub fn multiline(prompt: &str) -> Result<String> {
-    fe().multiline(prompt)
-}
-pub fn question(step: &str, ask: &Ask) -> Result<String> {
-    fe().question(step, ask)
-}
 pub fn agent_started(label: &str, agent: &str) {
     fe().agent_started(label, agent)
 }
@@ -228,6 +264,12 @@ pub fn side_chat() -> bool {
 }
 pub fn close(outcome: &str) {
     fe().close(outcome)
+}
+pub fn thread(t: &Thread) {
+    fe().thread(t)
+}
+pub fn settle(t: &Thread) -> Result<ThreadEvent> {
+    fe().settle(t)
 }
 
 /// Drops ANSI escape sequences (agents' colored output).

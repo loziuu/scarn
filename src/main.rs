@@ -10,6 +10,7 @@ mod prompt;
 mod report;
 mod results;
 mod state;
+mod thread;
 mod ui;
 mod workflow;
 

@@ -73,10 +73,10 @@ your own Claude sessions in that repo never see what a scarn chat saved. Set
 under the agent output (`Esc` closes it), or `Ctrl-W` to switch between the full chat
 and the workflow. The chat agent runs **read-only** then, with `readonly_args`, and is
 told which work is running and where its `state.md` is. So you can ask "why did the
-review flag that?" without it touching the tree. When a step asks you something, the
-dashboard switches to the workflow. Keys typed in the first moment after a dialog opens
-are ignored, so text meant for the chat can't answer it. In the simple interface there
-is only one stdin, so the chat waits until the workflow ends.
+review flag that?" without it touching the tree. When a step asks you something, it
+lands in the [workflow thread](#the-workflow-thread) and nothing takes the focus:
+`Ctrl-T` goes there. In the simple interface there is only one stdin, so the chat waits
+until the workflow ends.
 
 ## Two interfaces
 
@@ -89,17 +89,19 @@ is only one stdin, so the chat waits until the workflow ends.
     first, and step titles and warnings also flash in the footer
   - a header with the running cost, the tokens used and a clock
 
-  Questions and gates open as dialogs over the main panes, so the pipeline stays
-  visible. Keys: `Tab`/`←→` or `1`–`4` switch tabs, `f` moves focus (agent output →
+  The workflow's questions and gates arrive as cards in the
+  [workflow thread](#the-workflow-thread), in the bottom pane; nothing pops up. Keys: `Tab`/`←→` or `1`–`4` switch tabs, `f` moves focus (agent output →
   tabs → pipeline), `↑↓ PgUp PgDn` scroll, `End` follows the output again, and `q`
   quits (it stops the running agent, and `scarn resume` re-runs the interrupted step).
   `Ctrl-C` stops what's running first: the chat's answer or the workflow's step,
   whichever is in view, else the other one. A stopped answer is dropped and the chat
   goes on; a stopped step pauses the workflow, and `/resume` or `scarn resume` runs it
   again. Pressed again while stopping, or with nothing running, `Ctrl-C` leaves like
-  `q` (or `/quit` in an idle chat).
-  In a dialog: `↑↓` and `Enter`, or a number. In a text field: `Enter` (multi-line:
-  `Ctrl-S`) submits. `Ctrl-C` in a dialog pauses.
+  `q` (or `/quit` in an idle chat). With the workflow waiting on you and nothing
+  running, `Ctrl-C` pauses the work instead.
+  The few dialogs left (leaving, and the pickers when scarn starts): `↑↓` and `Enter`,
+  or a number. In a text field: `Enter` (multi-line: `Ctrl-S`) submits. `Ctrl-C` in a
+  dialog pauses.
 
   Any step that already ran can be read again. With the pipeline focused, `↑↓` (or
   `k`/`j`) pick a row, and the agent area shows that row's newest run instead of the
@@ -138,6 +140,37 @@ Both can be configured in `[ui]` (see `scarn.example.toml`):
 
 `[ui]` merges key by key across the global and repo configs. `--ui` and `SCARN_UI`
 override `ui.mode`. Mistyped keys and bad values are refused when scarn starts.
+
+### The workflow thread
+
+Each piece of work has a thread in the dashboard. Everything the workflow needs from you
+lands there as a card: a step's questions (all of them at once), the gates
+(`Design: approve?`, acceptance) and the other choices (a failed step, a limit reached).
+While a card is open, the header, the pipeline row and the footer turn sand, and the
+bottom pane shows the thread. Nothing takes the focus: you can keep reading the output,
+the tabs or the chat. `Tab`/`←→` bring the tabs back, and a new card shows the thread
+again.
+
+- `Ctrl-T` goes to the thread from anywhere (again, or `Esc`, goes back to the output).
+- `Alt-1`..`Alt-9` answer the selected card with that option; `Tab`/`Shift-Tab` move
+  between the open cards. A question settles with the option's full text, not its number.
+- Anything you type and send with `Enter` goes to a **read-only discussion agent**: the
+  chat's agent (`[steps] chat`), run with `readonly_args` whatever its config says. It
+  sees the open cards, the asking step's report and what was said so far, and it can
+  propose an answer for a card: `Alt-Y` accepts it, `Alt-E` lets you write your own
+  answer (pre-filled with the proposal).
+- An option that needs your words (*Give feedback and revise*, acceptance's *No*) takes
+  what was said in the thread when there is something, else asks for the words in the
+  thread's input box.
+- When the questions are settled, the step runs again with the answers, plus the
+  discussion's transcript if there was one. Decisions keep only the answers.
+- `Ctrl-C` with nothing running pauses the work; with the discussion agent answering, it
+  stops only that answer.
+
+The thread is saved as `thread.json` in the work's folder and shown again by
+`scarn resume`. Questions left open when scarn stopped are offered again, with what was
+said about them, before the step runs again. The simple interface asks the same
+questions as plain prompts, one at a time.
 
 ## How it splits the work
 
