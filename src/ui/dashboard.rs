@@ -105,15 +105,18 @@ fn terminal_modes(on: bool, mouse: bool) {
 
 fn write_modes(out: &mut impl Write, on: bool, mouse: bool) -> std::io::Result<()> {
     use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    // Each mode is set on its own: on Windows the keyboard flags are
+    // unsupported (an error), and that must not skip the mouse capture.
+    // Without it the wheel reaches the prompt as arrow keys.
     if on {
-        crossterm::queue!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+        let _ = crossterm::queue!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
         if mouse {
-            crossterm::queue!(out, EnableMouseCapture)?;
+            let _ = crossterm::queue!(out, EnableMouseCapture);
         }
     } else {
-        crossterm::queue!(out, PopKeyboardEnhancementFlags)?;
+        let _ = crossterm::queue!(out, PopKeyboardEnhancementFlags);
         if mouse {
-            crossterm::queue!(out, DisableMouseCapture)?;
+            let _ = crossterm::queue!(out, DisableMouseCapture);
         }
     }
     out.flush()
