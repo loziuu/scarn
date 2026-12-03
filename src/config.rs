@@ -74,6 +74,19 @@ pub enum OutputFormat {
     ClaudeStreamJson,
 }
 
+/// Where an agent's usage comes from; the unit follows the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsageSource {
+    /// Reports no usage.
+    None,
+    /// The stream's `result` events: USD and tokens.
+    ClaudeStream,
+    /// The file Copilot writes for `--usage-output-file {usage_file}`:
+    /// AI credits and tokens.
+    CopilotFile,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub command: String,
@@ -86,6 +99,10 @@ pub struct AgentConfig {
     pub prompt_via: PromptVia,
     #[serde(default)]
     pub output: OutputFormat,
+    /// How the agent reports usage. Unset: `claude-stream` for
+    /// `output = "claude-stream-json"`, else `none`.
+    #[serde(default)]
+    pub usage: Option<UsageSource>,
     /// Args put first to continue an earlier session, `{session_id}`
     /// replaced (Claude: `["--resume", "{session_id}"]`). Without it,
     /// chat replays the conversation to the agent every turn.
@@ -108,6 +125,13 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    pub fn usage_source(&self) -> UsageSource {
+        self.usage.unwrap_or(match self.output {
+            OutputFormat::ClaudeStreamJson => UsageSource::ClaudeStream,
+            OutputFormat::Text => UsageSource::None,
+        })
+    }
+
     pub fn has(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
     }
@@ -431,6 +455,7 @@ fn presets() -> BTreeMap<String, AgentConfig> {
             readonly_args: Some(s(&["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*)"])),
             prompt_via: PromptVia::Stdin,
             output: OutputFormat::ClaudeStreamJson,
+            usage: Some(UsageSource::ClaudeStream),
             resume: Some(s(&["--resume", "{session_id}"])),
             chat_args: s(&["--settings", r#"{"autoMemoryDirectory":"{chat_dir}/memory"}"#]),
             capabilities: vec![],
@@ -446,6 +471,7 @@ fn presets() -> BTreeMap<String, AgentConfig> {
             readonly_args: Some(s(&["exec", "--sandbox", "read-only", "-"])),
             prompt_via: PromptVia::Stdin,
             output: OutputFormat::Text,
+            usage: Some(UsageSource::None),
             resume: None,
             chat_args: vec![],
             capabilities: vec![],
@@ -457,10 +483,11 @@ fn presets() -> BTreeMap<String, AgentConfig> {
         "copilot".into(),
         AgentConfig {
             command: "copilot".into(),
-            args: s(&["-p", "{prompt}", "--allow-all-tools", "--add-dir", "{cwd}", "--add-dir", "{config_dir}"]),
+            args: s(&["-p", "{prompt}", "--allow-all-tools", "--add-dir", "{cwd}", "--add-dir", "{config_dir}", "--add-dir", "{scarn_dir}", "--usage-output-file", "{usage_file}"]),
             readonly_args: None,
             prompt_via: PromptVia::Arg,
             output: OutputFormat::Text,
+            usage: Some(UsageSource::CopilotFile),
             resume: None,
             chat_args: vec![],
             capabilities: vec![],
@@ -682,6 +709,19 @@ mod tests {
         assert!(ui.validate().is_err());
         let typo: Result<UiConfig, _> = toml::from_str("[dashboard]\nacent = \"red\"");
         assert!(typo.is_err());
+    }
+
+    #[test]
+    fn usage_defaults_to_the_output_format_and_refuses_typos() {
+        let cfg = |s: &str| toml::from_str::<AgentConfig>(s);
+        assert_eq!(cfg("command = \"c\"\noutput = \"claude-stream-json\"").unwrap().usage_source(), UsageSource::ClaudeStream);
+        assert_eq!(cfg("command = \"c\"").unwrap().usage_source(), UsageSource::None);
+        assert!(cfg("command = \"c\"\nusage = \"gold\"").is_err());
+        let p = presets();
+        assert_eq!(p["claude"].usage_source(), UsageSource::ClaudeStream);
+        assert_eq!(p["codex"].usage_source(), UsageSource::None);
+        assert_eq!(p["copilot"].usage_source(), UsageSource::CopilotFile);
+        assert!(p["copilot"].args.iter().any(|a| a == "{usage_file}"));
     }
 
     #[test]

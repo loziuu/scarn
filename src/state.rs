@@ -299,15 +299,22 @@ impl State {
         self.dir().join("state.md")
     }
 
-    /// What the work's agents spent, from the Claude streams under
-    /// `reports/` (so work from before this was counted is counted too).
-    /// Agents that don't report a cost add nothing.
+    /// What the work's agents spent, from the Claude streams and Copilot
+    /// usage files under `reports/` (so work from before this was counted is
+    /// counted too). Agents that don't report usage add nothing.
     pub fn spent(&self) -> Usage {
         let mut total = Usage::default();
         for e in std::fs::read_dir(self.dir().join("reports")).into_iter().flatten().flatten() {
-            if e.file_name().to_string_lossy().ends_with(".stream.jsonl")
-                && let Some(u) = std::fs::read_to_string(e.path()).ok().as_deref().and_then(crate::agent::spent)
-            {
+            let name = e.file_name().to_string_lossy().to_string();
+            let read = || std::fs::read_to_string(e.path()).ok();
+            let u = if name.ends_with(".stream.jsonl") {
+                read().as_deref().and_then(crate::agent::spent)
+            } else if name.ends_with(".usage.json") {
+                read().as_deref().and_then(crate::agent::copilot_spent)
+            } else {
+                None
+            };
+            if let Some(u) = u {
                 total.add(&u);
             }
         }
@@ -488,6 +495,17 @@ mod tests {
         let u = st.spent();
         assert_eq!((u.cost, u.tokens()), (0.75, 1105));
         assert_eq!(State { slug: "none".into(), project: root.path().into(), ..Default::default() }.spent(), Usage::default());
+    }
+
+    #[test]
+    fn spent_also_adds_up_copilot_usage_files() {
+        let root = tempfile::tempdir().unwrap();
+        let st = saved(root.path(), "fix-it");
+        let reports = st.dir().join("reports");
+        std::fs::write(reports.join("r1p2-review.usage.json"), r#"{"totalNanoAiu":2000000000,"tokenDetails":{"output":{"tokenCount":7}}}"#).unwrap();
+        std::fs::write(reports.join("r1p3-review.usage.json"), "garbage").unwrap();
+        let u = st.spent();
+        assert_eq!((u.cost, u.credits, u.tokens()), (0.5, 2.0, 1107));
     }
 
     #[test]

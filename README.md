@@ -33,7 +33,7 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 |---|---|
 | `/run <request>` | start the workflow. The conversation so far goes into its `state.md` ("From the chat that started this"), so steps treat what you agreed as your decisions |
 | `/resume [slug]` | continue unfinished work |
-| `/work` | the workflows page: every workflow, newest first, with its status, cost and tokens, and the project's total. Pick one to see its details and resume, rename or delete it (also `/workflows`, `/w`). Cost comes from the Claude runs' saved streams, so agents that don't report cost count as $0. While a workflow runs, the list is printed and the actions wait until it's done or paused |
+| `/work` | the workflows page: every workflow, newest first, with its status, cost and tokens, and the project's total. Pick one to see its details and resume, rename or delete it (also `/workflows`, `/w`). Cost comes from the Claude runs' saved streams (USD) and Copilot's usage files (AI credits), so agents that don't report usage count as $0. While a workflow runs, the list is printed and the actions wait until it's done or paused |
 | `/list` | this project's work, as `scarn list` shows it (also `/ls`) |
 | `/doctor` | check git, config, agents, workflows and the knowledge base, as `scarn doctor` does |
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
@@ -351,6 +351,15 @@ tables.
 `scarn.example.toml` documents every key. The presets for `codex` and `copilot` have not been run
 here (those CLIs weren't installed): check their flags with `scarn doctor` and a
 first run.
+
+**Usage and cost** are per agent type, set by the agent's `usage` key: `claude-stream`
+(USD, read from the stream; the default for `output = "claude-stream-json"`),
+`copilot-file` (AI credits, `AIC`, read from the file Copilot writes for
+`--usage-output-file {usage_file}`) or `none`. `{usage_file}` expands to
+`<report>.usage.json` in the work's `reports/`. The two units are never converted: a work
+that used both shows `$0.42 + 12.4 AIC`, and `12.4+ AIC` when Copilot flagged its figure
+as incomplete. Missing or unreadable usage never fails a run. `scarn doctor` flags
+`usage = "copilot-file"` without `{usage_file}` in the args.
 
 ## Windows
 

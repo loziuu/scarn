@@ -219,7 +219,7 @@ impl Frontend for Simple {
         }
     }
 
-    fn chat_info(&self, _agent: &str, _kb_auto: bool, _attached: usize, _cost: f64) {}
+    fn chat_info(&self, _agent: &str, _kb_auto: bool, _attached: usize, _spent: &Usage) {}
 
     fn chat_clear(&self) {
         use std::io::IsTerminal;

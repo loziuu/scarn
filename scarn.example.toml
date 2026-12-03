@@ -20,15 +20,21 @@ default_agent = "claude"
 
 # Override a preset or add any CLI. The prompt goes in via stdin (default),
 # as an argument ("arg": `{prompt}` in args) or as a file ("file": `{prompt_file}`).
-# `{cwd}` (the run directory) and `{config_dir}` (scarn's config directory) also expand in args.
+# `{cwd}` (the run directory) and `{config_dir}` (scarn's config directory) and `{scarn_dir}` (`~/.scarn`, where work and chats live) also expand in args.
 # The agent's stdout must end with the step's ```json result block.
 # `resume` (args put first, `{session_id}` filled in) lets the chat continue the
 # agent's own session instead of replaying the conversation each turn.
+# `usage` says where the agent's spend comes from, and so its unit: "claude-stream"
+# (USD, from the stream; the default with output = "claude-stream-json"), "copilot-file"
+# (AI credits, AIC, from the file `--usage-output-file {usage_file}` makes Copilot write;
+# `{usage_file}` expands only then, to `<report>.usage.json` beside the report) or
+# "none" (the default otherwise). Works mixing agents show both: `$0.42 + 12.4 AIC`.
 [agents.claude]
 command = "claude"
 args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep"]
 readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*)"]
 output = "claude-stream-json"
+usage = "claude-stream"
 resume = ["--resume", "{session_id}"]
 # Added to every chat turn, `{chat_dir}` = the conversation's directory: gives each
 # conversation its own Claude memory, so /clear really starts over.
@@ -39,6 +45,12 @@ capabilities = ["kb-mcp"]   # it has raggamuffin's MCP tools too; add "browser" 
 # command = "codex"
 # args = ["exec", "--full-auto", "-"]
 # readonly_args = ["exec", "--sandbox", "read-only", "-"]
+
+# [agents.copilot]
+# command = "copilot"
+# args = ["-p", "{prompt}", "--allow-all-tools", "--add-dir", "{cwd}", "--add-dir", "{config_dir}", "--add-dir", "{scarn_dir}", "--usage-output-file", "{usage_file}"]
+# prompt_via = "arg"
+# usage = "copilot-file"
 
 # [agents.aider]
 # command = "aider"

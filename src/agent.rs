@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
-use crate::config::{AgentConfig, OutputFormat, PromptVia};
+use crate::config::{AgentConfig, OutputFormat, PromptVia, UsageSource};
 use crate::ui;
 
 pub struct Invocation<'a> {
@@ -37,7 +37,12 @@ pub struct RunOutput {
 /// What one run spent: this run only, also when it resumed a session.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
+    /// USD, from agents that bill in dollars (Claude).
     pub cost: f64,
+    /// AI credits, from agents that bill in them (Copilot).
+    pub credits: f64,
+    /// The credits figure is known to be incomplete.
+    pub partial: bool,
     pub input: u64,
     pub cache_write: u64,
     pub cache_read: u64,
@@ -56,6 +61,8 @@ impl Usage {
 
     pub fn add(&mut self, o: &Usage) {
         self.cost += o.cost;
+        self.credits += o.credits;
+        self.partial |= o.partial;
         self.input += o.input;
         self.cache_write += o.cache_write;
         self.cache_read += o.cache_read;
@@ -190,14 +197,21 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     let cwd = inv.cwd.to_string_lossy();
     let cfg_dir = crate::config::config_dir();
     let cfg_dir = cfg_dir.to_string_lossy();
+    let scarn_dir = crate::config::home().join(".scarn");
+    let scarn_dir = scarn_dir.to_string_lossy();
+    let copilot_usage = inv.agent.usage_source() == UsageSource::CopilotFile;
+    let usage_path = inv.out_file.with_extension("usage.json");
+    let usage_file = usage_path.to_string_lossy();
     let args: Vec<String> = inv
         .extra_args
         .iter()
         .chain(base.iter())
         .map(|a| {
+            let a = if copilot_usage { a.replace("{usage_file}", &usage_file) } else { a.clone() };
             a.replace("{prompt_file}", &prompt_file)
                 .replace("{cwd}", &cwd)
                 .replace("{config_dir}", &cfg_dir)
+                .replace("{scarn_dir}", &scarn_dir)
                 .replace("{prompt}", inv.prompt)
         })
         .collect();
@@ -281,7 +295,8 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     // A run that finished as the user pressed Ctrl-C still counts as
     // stopped: they asked, and both callers drop it safely.
     let ok = status.success() && !stream.is_error && !stopped;
-    ui::agent_finished(inv.label, started.elapsed().as_secs(), ok, stream.usage);
+    let usage = if copilot_usage { std::fs::read_to_string(&usage_path).ok().as_deref().and_then(copilot_spent) } else { stream.usage };
+    ui::agent_finished(inv.label, started.elapsed().as_secs(), ok, usage);
     if stopped {
         return Err(Stopped.into());
     }
@@ -292,7 +307,28 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         let never_started = inv.agent.output == OutputFormat::ClaudeStreamJson && !stream.started;
         return Err(if never_started { e.context(NoSession) } else { e });
     }
-    Ok(RunOutput { report, session_id: stream.session_id, usage: stream.usage })
+    Ok(RunOutput { report, session_id: stream.session_id, usage })
+}
+
+/// What a Copilot `--usage-output-file` spent: `totalNanoAiu` as AI credits
+/// and the top-level `tokenDetails` (the per-model `inputTokens` include
+/// cache, so they'd count twice). None when it isn't a usage file.
+pub fn copilot_spent(json: &str) -> Option<Usage> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let details = &v["tokenDetails"];
+    if v["totalNanoAiu"].is_null() && !details.is_object() {
+        return None;
+    }
+    let tokens = |k: &str| details[k]["tokenCount"].as_u64().unwrap_or(0);
+    Some(Usage {
+        credits: v["totalNanoAiu"].as_f64().filter(|n| *n > 0.0).unwrap_or(0.0) / 1e9,
+        partial: v["aiCreditsStatus"].as_str().is_some_and(|s| s != "complete"),
+        input: tokens("input"),
+        cache_read: tokens("cache_read"),
+        cache_write: tokens("cache_write"),
+        output: tokens("output"),
+        ..Default::default()
+    })
 }
 
 /// The lines a saved Claude stream showed live: each event through the same
@@ -415,6 +451,7 @@ fn usage(v: &Value) -> Usage {
                 cache_write: n(m, "cacheCreationInputTokens"),
                 cache_read: n(m, "cacheReadInputTokens"),
                 output: n(m, "outputTokens"),
+                ..Default::default()
             });
             u
         });
@@ -427,6 +464,7 @@ fn usage(v: &Value) -> Usage {
         cache_write: n("cache_creation_input_tokens"),
         cache_read: n("cache_read_input_tokens"),
         output: n("output_tokens"),
+        ..Default::default()
     }
 }
 
@@ -469,6 +507,7 @@ pub fn sh_agent(script: &str) -> AgentConfig {
         readonly_args: None,
         prompt_via: PromptVia::Arg,
         output: OutputFormat::Text,
+        usage: None,
         resume: None,
         chat_args: vec![],
         capabilities: vec![],
@@ -524,6 +563,30 @@ mod stop_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         h.join().unwrap()
+    }
+
+    #[test]
+    fn a_copilot_run_reports_credits_from_its_usage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = sh_agent("");
+        agent.args = vec!["-c".into(), r#"echo '{"totalNanoAiu":2064920000,"tokenDetails":{"input":{"tokenCount":4}}}' > {usage_file}; echo report"#.into()];
+        agent.usage = Some(UsageSource::CopilotFile);
+        let out = run_full(&Invocation {
+            agent_name: "sh",
+            agent: &agent,
+            prompt: "hi",
+            prompt_file: &dir.path().join("r1p0-test.prompt.md"),
+            out_file: &dir.path().join("r1p0-test.md"),
+            cwd: dir.path(),
+            readonly: false,
+            label: "r1p0-test",
+            extra_args: &[],
+        })
+        .unwrap();
+        assert_eq!(out.report.trim(), "report");
+        assert!(dir.path().join("r1p0-test.usage.json").exists());
+        let u = out.usage.unwrap();
+        assert!((u.credits - 2.06492).abs() < 1e-9 && u.input == 4, "{u:?}");
     }
 
     #[test]
@@ -594,6 +657,68 @@ mod tests {
     fn stops_agents_with_the_platform_command() {
         assert_eq!(words(&stop_command(42, false)), ["kill", "-TERM", "42"]);
         assert_eq!(words(&stop_command(42, true)), ["taskkill", "/PID", "42", "/T", "/F"]);
+    }
+
+    #[test]
+    fn a_copilot_run_without_a_readable_usage_file_still_succeeds() {
+        let (command, args): (&str, Vec<&str>) = if cfg!(windows) {
+            ("powershell", vec!["-NoProfile", "-Command", "BODY; 'report'"])
+        } else {
+            ("sh", vec!["-c", "BODY; echo report"])
+        };
+        let bodies = if cfg!(windows) {
+            [("missing", "$null"), ("empty", "'' | Set-Content '{usage_file}'"), ("malformed", "'{oops' | Set-Content '{usage_file}'")]
+        } else {
+            [("missing", ":"), ("empty", ": > {usage_file}"), ("malformed", "echo '{oops' > {usage_file}")]
+        };
+        for (label, body) in bodies {
+            let dir = tempfile::tempdir().unwrap();
+            let agent = AgentConfig {
+                command: command.into(),
+                args: args.iter().map(|a| a.replace("BODY", body)).collect(),
+                readonly_args: None,
+                prompt_via: PromptVia::Arg,
+                output: OutputFormat::Text,
+                usage: Some(UsageSource::CopilotFile),
+                resume: None,
+                chat_args: vec![],
+                capabilities: vec![],
+                env: Default::default(),
+            };
+            let out = run_full(&Invocation {
+                agent_name: "fake",
+                agent: &agent,
+                prompt: "hi",
+                prompt_file: &dir.path().join("r1p0-test.prompt.md"),
+                out_file: &dir.path().join("r1p0-test.md"),
+                cwd: dir.path(),
+                readonly: false,
+                label: "r1p0-test",
+                extra_args: &[],
+            })
+            .unwrap();
+            assert_eq!(out.report.trim(), "report", "{label}");
+            assert!(out.usage.is_none(), "{label}: {:?}", out.usage);
+        }
+    }
+
+    #[test]
+    fn reads_a_copilot_usage_file() {
+        let json = r#"{"totalNanoAiu":2064920000,"aiCreditsStatus":"complete","tokenDetails":{"input":{"tokenCount":4},"cache_read":{"tokenCount":19487},"cache_write":{"tokenCount":7461},"output":{"tokenCount":4}},"modelMetrics":{"m":{"usage":{"inputTokens":26952}}}}"#;
+        let u = copilot_spent(json).unwrap();
+        assert!((u.credits - 2.06492).abs() < 1e-9);
+        assert_eq!((u.cost, u.input, u.cache_read, u.cache_write, u.output, u.partial), (0.0, 4, 19487, 7461, 4, false));
+        assert!(copilot_spent(&json.replace("complete", "partial")).unwrap().partial);
+        for bad in ["", "not json", "{}", "[]"] {
+            assert_eq!(copilot_spent(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn usage_add_keeps_dollars_and_credits_apart() {
+        let mut t = Usage { cost: 0.5, output: 1, ..Default::default() };
+        t.add(&Usage { credits: 2.0, partial: true, output: 2, ..Default::default() });
+        assert_eq!((t.cost, t.credits, t.partial, t.output), (0.5, 2.0, true, 3));
     }
 
     #[test]

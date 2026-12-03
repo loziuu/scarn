@@ -245,7 +245,7 @@ impl Frontend for Dashboard {
     fn chat_message(&self, role: &str, who: &str, text: &str) {
         self.send(Msg::Chat { role: role.into(), who: who.into(), text: text.into() })
     }
-    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, _cost: f64) {
+    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, _spent: &Usage) {
         self.send(Msg::ChatInfo { agent: agent.into(), kb_auto, attached })
     }
     fn chat_clear(&self) {
@@ -1550,7 +1550,7 @@ impl App {
             ),
             None => ("starting…".into(), vec![]),
         };
-        let cost = if self.cfg.show_cost { format!("${:.2} · {} tok  ", self.spent.cost, super::tokens(self.spent.tokens())) } else { String::new() };
+        let cost = if self.cfg.show_cost { format!("{}  ", super::spent_line(&self.spent)) } else { String::new() };
         let right = format!("{cost}{:02}:{:02}:{:02} ", el / 3600, el / 60 % 60, el % 60);
         let mut top = vec![Span::from(" scarn ").bold().fg(c(INK)).bg(self.accent), Span::from(" "), Span::from(req).bold()];
         let used: usize = top.iter().map(|s| s.width()).sum();
@@ -2132,7 +2132,7 @@ impl App {
             lines.push(Line::from(vec![Span::from(" next   ").fg(c(MUTED)), Span::from(format!("+{} sources", self.attached)).fg(c(INFO))]));
         }
         if self.cfg.show_cost {
-            lines.push(Line::from(vec![Span::from(" cost   ").fg(c(MUTED)), Span::from(format!("${:.2}", self.spent.cost))]));
+            lines.push(Line::from(vec![Span::from(" cost   ").fg(c(MUTED)), Span::from(super::money(&self.spent))]));
             lines.push(Line::from(vec![Span::from(" tokens ").fg(c(MUTED)), Span::from(super::tokens(self.spent.tokens()))]));
             lines.push(Line::from(vec![Span::from("  in    ").fg(c(MUTED)), Span::from(super::tokens(self.spent.input))]));
             lines.push(Line::from(vec![Span::from("  c.wr  ").fg(c(MUTED)), Span::from(super::tokens(self.spent.cache_write))]));
@@ -3245,7 +3245,7 @@ mod render_tests {
         for l in ["⚙ Bash git diff 3f2a9c1 8be01d2 -- .", "⚙ Read src/items/api.rs", "Checking the access check on PUT /items/{id}…", "↳ error: no such file"] {
             app.msg(Msg::AgentLine { label: "r1p2-review-pass".into(), line: l.into() });
         }
-        app.spent = Usage { cost: 0.42, input: 120, cache_write: 18_000, cache_read: 1_210_000, output: 9_400 };
+        app.spent = Usage { cost: 0.42, input: 120, cache_write: 18_000, cache_read: 1_210_000, output: 9_400, ..Default::default() };
         app
     }
 

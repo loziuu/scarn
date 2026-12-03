@@ -69,7 +69,7 @@ pub struct ChatSession {
     attached: Vec<Hit>,
     dir: PathBuf,
     n: usize,
-    cost: f64,
+    cost: Usage,
 }
 
 /// Most characters of conversation replayed to an agent that can't resume.
@@ -168,7 +168,7 @@ impl ChatSession {
             attached: vec![],
             dir,
             n: 0,
-            cost: 0.0,
+            cost: Usage::default(),
         })
     }
 
@@ -276,7 +276,7 @@ impl ChatSession {
         });
         match result {
             Ok(out) if !out.report.trim().is_empty() => {
-                self.cost += out.usage.map_or(0.0, |u| u.cost);
+                self.cost.add(&out.usage.unwrap_or_default());
                 let before = self.turns.len();
                 let _ = std::fs::write(self.dir.join(format!("transcript-before-compact-{}.json", self.n)), serde_json::to_string_pretty(&self.turns).unwrap_or_default());
                 let now = chrono::Local::now().format("%H:%M").to_string();
@@ -296,7 +296,7 @@ impl ChatSession {
     }
 
     fn info(&self) {
-        ui::chat_info(&self.agent, self.kb_auto, self.attached.len(), self.cost);
+        ui::chat_info(&self.agent, self.kb_auto, self.attached.len(), &self.cost);
     }
 
     fn system(&self, text: &str) {
@@ -404,7 +404,7 @@ impl ChatSession {
                 t
             });
             let rows = report::work_rows(&all);
-            let summary = format!("{} workflows · ${:.2} · {} tokens", all.len(), total.cost, ui::tokens(total.tokens()));
+            let summary = format!("{} workflows · {} · {} tokens", all.len(), ui::money(&total), ui::tokens(total.tokens()));
             if let Some(w) = shared.active() {
                 self.system(&format!(
                     "{summary}\n\n{}\n\n`{}` is running: resume, rename and delete are here once it's done or paused.",
@@ -641,7 +641,7 @@ impl ChatSession {
                     // Its session now holds everything up to here.
                     self.seen.insert(self.agent.clone(), self.turns.len());
                 }
-                self.cost += out.usage.map_or(0.0, |u| u.cost);
+                self.cost.add(&out.usage.unwrap_or_default());
                 self.attached.clear();
                 ui::chat_message("assistant", &self.agent, out.report.trim());
                 self.save();
@@ -737,7 +737,7 @@ mod tests {
             attached: vec![],
             dir: PathBuf::from("/tmp"),
             n: 0,
-            cost: 0.0,
+            cost: Usage::default(),
         }
     }
 
@@ -881,7 +881,7 @@ mod tests {
         fn chat_message(&self, role: &str, _: &str, text: &str) {
             self.0.lock().unwrap().push((role.to_string(), text.to_string()));
         }
-        fn chat_info(&self, _: &str, _: bool, _: usize, _: f64) {}
+        fn chat_info(&self, _: &str, _: bool, _: usize, _: &Usage) {}
         fn chat_clear(&self) {}
         fn workflow_active(&self, _: bool) {}
         fn side_chat(&self) -> bool {

@@ -44,7 +44,7 @@ pub fn list(root: &Path) -> String {
 }
 
 fn spend(u: &Usage) -> String {
-    format!("${:.2} · {} tok", u.cost, tokens(u.tokens()))
+    crate::ui::spent_line(u)
 }
 
 /// Where a work stands, for the workflows page: `done`, or the step it
@@ -62,7 +62,7 @@ pub fn work_rows(all: &[(State, Usage)]) -> Vec<String> {
     let slug = |(s, _): &(State, Usage)| cut(&s.slug);
     let at = |(s, _): &(State, Usage)| status(s);
     let flow = |(s, _): &(State, Usage)| s.workflow_name().to_string();
-    let cost = |(_, u): &(State, Usage)| format!("${:.2}", u.cost);
+    let cost = |(_, u): &(State, Usage)| crate::ui::money(u);
     let tok = |(_, u): &(State, Usage)| format!("{} tok", tokens(u.tokens()));
     let (ws, wa, wf, wc, wt) = (width(&slug), width(&at), width(&flow), width(&cost), width(&tok));
     all.iter()
@@ -73,14 +73,14 @@ pub fn work_rows(all: &[(State, Usage)]) -> Vec<String> {
 /// A work's details, above the page's actions for it.
 pub fn work_details(s: &State, u: &Usage) -> String {
     format!(
-        "{}\n\nWorkflow  {}\nStatus    {}, round {} pass {}\nStarted   {}\nSpent     ${:.2}, {} tokens ({} in, {} cache write, {} cache read, {} out)\nLast      {}",
+        "{}\n\nWorkflow  {}\nStatus    {}, round {} pass {}\nStarted   {}\nSpent     {}, {} tokens ({} in, {} cache write, {} cache read, {} out)\nLast      {}",
         s.request,
         s.workflow_name(),
         status(s),
         s.round,
         s.build_pass,
         s.created,
-        u.cost,
+        crate::ui::money(u),
         tokens(u.tokens()),
         tokens(u.input),
         tokens(u.cache_write),
@@ -167,6 +167,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_work_with_both_agents_shows_both_units_in_rows_and_details() {
+        let st = State { slug: "mixed".into(), created: "2026-11-30 14:02".into(), ..Default::default() };
+        let u = Usage { cost: 0.42, credits: 12.4, output: 100, ..Default::default() };
+        let rows = work_rows(&[(st.clone(), u.clone())]);
+        assert!(rows[0].contains("$0.42 + 12.4 AIC"), "{rows:?}");
+        assert!(work_details(&st, &u).contains("\nSpent     $0.42 + 12.4 AIC"));
+        let copilot_only = Usage { credits: 2.0, ..Default::default() };
+        assert!(work_rows(&[(st, copilot_only)])[0].contains("2.0 AIC"));
+    }
+
+    #[test]
     fn work_rows_line_up_without_a_header() {
         let st = |slug: &str, done: bool| State {
             slug: slug.into(),
@@ -186,6 +197,16 @@ mod tests {
             format!("{:<40}  done       -  $0.00       0 tok  2026-11-30 14:02", "x"),
             format!("{slug}  done       -  $0.00       0 tok  2026-11-30 14:02"),
         ]);
+    }
+
+    #[test]
+    fn spend_shows_each_unit_its_agents_bill_in() {
+        let u = |cost, credits, partial| Usage { cost, credits, partial, output: 1_200_000, ..Default::default() };
+        assert_eq!(spend(&u(0.42, 0.0, false)), "$0.42 · 1.20M tok");
+        assert_eq!(spend(&u(0.0, 12.4, false)), "12.4 AIC · 1.20M tok");
+        assert_eq!(spend(&u(0.42, 12.4, false)), "$0.42 + 12.4 AIC · 1.20M tok");
+        assert_eq!(spend(&u(0.0, 12.4, true)), "12.4+ AIC · 1.20M tok");
+        assert_eq!(spend(&Usage::default()), "$0.00 · 0 tok");
     }
 
     #[test]

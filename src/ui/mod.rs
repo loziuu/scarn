@@ -75,7 +75,7 @@ pub trait Frontend: Send + Sync {
     fn chat_read(&self) -> Option<String>;
     /// `role`: assistant | system.
     fn chat_message(&self, role: &str, who: &str, text: &str);
-    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, cost: f64);
+    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, spent: &Usage);
     /// Empties the chat window.
     fn chat_clear(&self);
     /// A workflow starts or ends inside a chat session.
@@ -220,6 +220,23 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
+/// What was spent, in the unit each agent bills in: `$0.42`, `12.4 AIC`
+/// (AI credits; `12.4+ AIC` when incomplete), or `$0.42 + 12.4 AIC`.
+/// Nothing spent is `$0.00`.
+pub fn money(u: &Usage) -> String {
+    let credits = format!("{:.1}{} AIC", u.credits, if u.partial { "+" } else { "" });
+    match (u.cost > 0.0, u.credits > 0.0) {
+        (true, true) => format!("${:.2} + {credits}", u.cost),
+        (false, true) => credits,
+        _ => format!("${:.2}", u.cost),
+    }
+}
+
+/// `$0.42 · 1.2M tok`.
+pub fn spent_line(u: &Usage) -> String {
+    format!("{} · {} tok", money(u), tokens(u.tokens()))
+}
+
 /// A finished run's spend for its log line:
 /// `, $0.12, 340.2k tokens (14 in, 11.1k cache write, 257.0k cache read, 4.1k out)`.
 /// `in` is uncached input only; cache reads are the context re-read each turn.
@@ -227,8 +244,8 @@ fn spend(usage: Option<Usage>) -> String {
     usage
         .map(|u| {
             format!(
-                ", ${:.2}, {} tokens ({} in, {} cache write, {} cache read, {} out)",
-                u.cost,
+                ", {}, {} tokens ({} in, {} cache write, {} cache read, {} out)",
+                money(&u),
                 tokens(u.tokens()),
                 tokens(u.input),
                 tokens(u.cache_write),
@@ -250,8 +267,8 @@ pub fn chat_read() -> Option<String> {
 pub fn chat_message(role: &str, who: &str, text: &str) {
     fe().chat_message(role, who, text)
 }
-pub fn chat_info(agent: &str, kb_auto: bool, attached: usize, cost: f64) {
-    fe().chat_info(agent, kb_auto, attached, cost)
+pub fn chat_info(agent: &str, kb_auto: bool, attached: usize, spent: &Usage) {
+    fe().chat_info(agent, kb_auto, attached, spent)
 }
 pub fn chat_clear() {
     fe().chat_clear()
@@ -294,4 +311,19 @@ pub fn strip_ansi(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+#[cfg(test)]
+mod spend_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_run_line_shows_the_units_its_agent_bills_in() {
+        let copilot = Usage { credits: 2.06492, input: 4, cache_read: 19487, cache_write: 7461, output: 4, ..Default::default() };
+        let line = spend(Some(copilot));
+        assert!(line.starts_with(", 2.1 AIC, ") && !line.contains('$'), "{line}");
+        let claude = Usage { cost: 0.12, output: 5, ..Default::default() };
+        assert!(spend(Some(claude)).starts_with(", $0.12, "));
+        assert_eq!(spend(None), "");
+    }
 }

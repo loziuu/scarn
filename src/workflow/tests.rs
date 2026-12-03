@@ -114,7 +114,7 @@ impl Frontend for FakeUi {
         None
     }
     fn chat_message(&self, _: &str, _: &str, _: &str) {}
-    fn chat_info(&self, _: &str, _: bool, _: usize, _: f64) {}
+    fn chat_info(&self, _: &str, _: bool, _: usize, _: &crate::agent::Usage) {}
     fn chat_clear(&self) {}
     fn workflow_active(&self, _: bool) {}
     fn side_chat(&self) -> bool {
@@ -247,6 +247,7 @@ impl H {
             readonly_args: None,
             prompt_via: PromptVia::Stdin,
             output: OutputFormat::Text,
+            usage: None,
             resume: None,
             chat_args: vec![],
             capabilities: caps,

@@ -654,6 +654,11 @@ pub fn check(cfg: &Config, layers: &Layers) -> Vec<Problem> {
             out.push(Problem { file: "config [steps]".into(), message: format!("`{step}`: `readonly = false` is ignored: review always runs read-only") });
         }
     }
+    for (name, a) in &cfg.agents {
+        if a.usage_source() == crate::config::UsageSource::CopilotFile && !a.args.iter().chain(a.readonly_args.iter().flatten()).any(|x| x.contains("{usage_file}")) {
+            out.push(Problem { file: "config [agents]".into(), message: format!("agent `{name}` has `usage = \"copilot-file\"` but no `{{usage_file}}` in its args, so it reports no usage") });
+        }
+    }
     if !agent_ok(&cfg.default_agent) {
         out.push(Problem { file: "config".into(), message: format!("`default_agent = \"{}\"` isn't configured in [agents]", cfg.default_agent) });
     }
@@ -1060,5 +1065,13 @@ mod tests {
         // The shipped files themselves are fine.
         assert!(!problems.iter().any(|p| p.file.starts_with("shipped")), "{}", text.join("\n"));
         assert!(check(&cfg(), &Layers::default()).is_empty());
+    }
+
+    #[test]
+    fn check_flags_copilot_usage_without_a_usage_file() {
+        let mut c = cfg();
+        c.agents.get_mut("copilot").unwrap().args.retain(|a| a != "{usage_file}");
+        let problems = check(&c, &Layers::default());
+        assert!(problems.iter().any(|p| p.message.contains("agent `copilot`") && p.message.contains("{usage_file}")), "{problems:?}");
     }
 }
