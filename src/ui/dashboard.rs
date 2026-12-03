@@ -1466,15 +1466,19 @@ impl App {
             self.draw_chat(f, main, false);
         } else {
             self.draw_pipeline(f, side);
-            let pct = self.cfg.agent_pane;
-            let [agent, tabs] = Layout::vertical([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)]).areas(main);
-            self.draw_agents(f, agent);
-            if self.chat_open {
-                self.draw_chat(f, tabs, true);
-            } else if self.thread_in_pane() {
-                self.draw_thread(f, tabs);
+            if !self.chat_open && self.thread_in_pane() {
+                // Reports run long: the thread takes the whole right side,
+                // the sidebar stays. `Ctrl-T` brings the agent panes back.
+                self.draw_thread(f, main);
             } else {
-                self.draw_tabs(f, tabs);
+                let pct = self.cfg.agent_pane;
+                let [agent, tabs] = Layout::vertical([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)]).areas(main);
+                self.draw_agents(f, agent);
+                if self.chat_open {
+                    self.draw_chat(f, tabs, true);
+                } else {
+                    self.draw_tabs(f, tabs);
+                }
             }
         }
         self.draw_footer(f, footer);
@@ -2081,7 +2085,7 @@ impl App {
                     Who::Agent(a) => {
                         rows.push(Line::default());
                         rows.push(Line::from(vec![Span::styled(a.clone(), Style::new().fg(c(INFO)).bold()), Span::styled(format!(" · read-only · {}", clock(&m.at)), muted)]));
-                        rows.extend(markdown_rows(&strip_ansi(&m.text), w));
+                        rows.extend(markdown_rows_spaced(&strip_ansi(&m.text), w));
                         for p in &m.proposals {
                             let live = r.is_open() && r.card(p.card).is_some_and(|c| c.is_open());
                             let style = if live { Style::new().fg(c(WARN)) } else { muted };
@@ -2202,7 +2206,7 @@ impl App {
                 }
                 "assistant" => {
                     rows.push(header(&e.who, &e.at, c(INFO)));
-                    rows.extend(markdown_rows(&e.text, width.saturating_sub(2)));
+                    rows.extend(markdown_rows_spaced(&e.text, width.saturating_sub(2)));
                 }
                 _ => {
                     for l in e.text.lines() {
@@ -2247,11 +2251,39 @@ const CHAT_MAX_WIDTH: usize = 100;
 /// hanging indents, quotes, `**bold**`, `` `code` ``, fenced code blocks and
 /// GFM tables. Each row is at most `width + 2` columns, its indent included.
 fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_rows_with(text, width, false)
+}
+
+/// [`markdown_rows`] with a blank row between blocks (paragraphs, list
+/// items, headings, quotes, code and tables), so long answers breathe. The
+/// lines of one soft-wrapped paragraph stay together.
+fn markdown_rows_spaced(text: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_rows_with(text, width, true)
+}
+
+fn markdown_rows_with(text: &str, width: usize, spaced: bool) -> Vec<Line<'static>> {
     let muted = Style::new().fg(c(MUTED));
     let lines: Vec<&str> = text.lines().collect();
     let mut rows = vec![];
     let mut fence = false;
     let mut next = 0;
+    // A block starts on this line: not a plain line continuing a paragraph.
+    let block = |l: &str| {
+        let t = l.trim_start();
+        let numbered = t.split_once(". ").is_some_and(|(n, _)| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()));
+        t.starts_with('#') || t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || t.starts_with('>') || t.starts_with("```") || t.starts_with('|') || numbered
+    };
+    // After the source lines up to `next`: a gap, unless the next line is
+    // blank (the text's own gap) or carries the same paragraph on.
+    let gap = |rows: &mut Vec<Line<'static>>, prev: &str, next: usize| {
+        if let Some(n) = lines.get(next)
+            && spaced
+            && !n.trim().is_empty()
+            && (block(prev) || block(n))
+        {
+            rows.push(Line::default());
+        }
+    };
     while let Some(&l) = lines.get(next) {
         next += 1;
         if !fence
@@ -2260,11 +2292,15 @@ fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
         {
             rows.extend(table);
             next += len - 1;
+            gap(&mut rows, "|", next);
             continue;
         }
         if l.trim_start().starts_with("```") {
             fence = !fence;
             rows.push(Line::styled(format!("  {}", if fence { "┌──" } else { "└──" }), muted));
+            if !fence {
+                gap(&mut rows, l, next);
+            }
             continue;
         }
         if fence {
@@ -2292,6 +2328,9 @@ fn markdown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
         for (i, cells) in wrap_display(&inline_md(body, base), (width + 2).saturating_sub(lead_w).max(1)).into_iter().enumerate() {
             let prefix = if i == 0 { Span::styled(lead.clone(), lead_style) } else { Span::styled(hang.clone(), lead_style) };
             rows.push(styled_line(vec![prefix], &cells));
+        }
+        if !t.is_empty() {
+            gap(&mut rows, l, next);
         }
     }
     rows
@@ -2935,6 +2974,18 @@ mod tests {
 
     fn markdown_text(text: &str, width: usize) -> Vec<String> {
         markdown_rows(text, width).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+    }
+
+    #[test]
+    fn spaced_markdown_gaps_blocks_but_keeps_paragraph_lines_together() {
+        let text = "## Findings\nfirst line\nsame paragraph\n- one\n- two\n\nafter\n```\ncode\n```\nend";
+        let rows: Vec<String> = markdown_rows_spaced(text, 40).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert_eq!(
+            rows,
+            ["  Findings", "", "  first line", "  same paragraph", "", "  • one", "", "  • two", "  ", "  after", "", "  ┌──", "  │ code", "  └──", "", "  end"]
+        );
+        // The plain variant is unchanged.
+        assert_eq!(markdown_text("- one\n- two", 40), ["  • one", "  • two"]);
     }
 
     #[test]
