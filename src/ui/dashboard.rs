@@ -7,7 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,6 +73,8 @@ enum Msg {
     Close(Sender<()>),
     /// The work's thread, whole, after every change (T9).
     Thread(Box<Thread>),
+    /// A terminal event (key, mouse, resize), from [`forward_input`].
+    Input(std::io::Result<Event>),
 }
 
 pub struct Dashboard {
@@ -127,6 +130,36 @@ fn write_modes(out: &mut impl Write, on: bool, mouse: bool) -> std::io::Result<(
     out.flush()
 }
 
+/// Input that comes in bursts and only moves something (a scroll, a drag
+/// extending a selection, the pointer): a batch of it draws as one frame.
+fn is_streaming(e: &Event) -> bool {
+    matches!(e, Event::Mouse(m) if matches!(m.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::Drag(_) | MouseEventKind::Moved))
+        || matches!(e, Event::Resize(..))
+}
+
+/// The Message boxes' cursor: a full block, easy to spot.
+const CURSOR: &str = "█";
+
+/// Reads terminal events on their own thread and sends them down the app's
+/// channel, so a keypress wakes the loop as soon as it arrives instead of
+/// waiting out the redraw timeout. Stops within one poll once `stop` is set,
+/// after the first read error (which it forwards), or when the app is gone.
+fn forward_input(tx: Sender<Msg>, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name("dashboard-input".into()).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let e = match event::poll(Duration::from_millis(50)) {
+                Ok(false) => continue,
+                Ok(true) => event::read(),
+                Err(e) => Err(e),
+            };
+            let failed = e.is_err();
+            if tx.send(Msg::Input(e)).is_err() || failed {
+                return;
+            }
+        }
+    })
+}
+
 impl Dashboard {
     pub fn start(cfg: DashboardConfig) -> Result<Dashboard> {
         let (tx, rx) = mpsc::channel();
@@ -137,10 +170,19 @@ impl Dashboard {
         let terminal = ratatui::try_init()?;
         let mouse = cfg.mouse;
         terminal_modes(true, mouse);
+        let input_tx = tx.clone();
         let thread = std::thread::Builder::new().name("dashboard".into()).spawn(move || {
-            let mut app = App::new(cfg, chat_tx);
-            app.thread_tx = thread_tx;
-            let r = app.run(terminal, rx);
+            let stop = Arc::new(AtomicBool::new(false));
+            let r = forward_input(input_tx, stop.clone()).map_err(anyhow::Error::from).and_then(|reader| {
+                let mut app = App::new(cfg, chat_tx);
+                app.thread_tx = thread_tx;
+                let r = app.run(terminal, rx);
+                // The reader must be done before the terminal goes back to
+                // the shell, or it would swallow the shell's keystrokes.
+                stop.store(true, Ordering::Relaxed);
+                let _ = reader.join();
+                r
+            });
             terminal_modes(false, mouse);
             ratatui::restore();
             if let Err(e) = r {
@@ -411,6 +453,12 @@ struct ChatEntry {
     at: String,
 }
 
+#[derive(Default)]
+struct ChatRows {
+    width: usize,
+    entries: Vec<Vec<Line<'static>>>,
+}
+
 struct App {
     cfg: DashboardConfig,
     chat_tx: Sender<String>,
@@ -421,6 +469,10 @@ struct App {
     chat_open: bool,
     workflow_active: bool,
     chat: Vec<ChatEntry>,
+    /// `chat` formatted for the last drawn width, one row list per entry.
+    /// Entries never change once pushed, so `draw_chat` only formats new
+    /// ones; a new width or `/clear` starts it over.
+    chat_rows: RefCell<ChatRows>,
     input: String,
     /// Prompts sent from the Message box this session, oldest first: `↑`/`↓`
     /// walk them. Kept here, not derived from `chat`, so `/clear` keeps them.
@@ -508,6 +560,7 @@ impl App {
             chat_open: false,
             workflow_active: false,
             chat: vec![],
+            chat_rows: RefCell::default(),
             input: String::new(),
             sent: vec![],
             recall: None,
@@ -553,35 +606,68 @@ impl App {
     }
 
     fn run(&mut self, mut term: DefaultTerminal, rx: Receiver<Msg>) -> Result<()> {
+        // A message taken off the channel that has to wait for a fresh frame.
+        let mut held: Option<Msg> = None;
         loop {
-            term.draw(|f| self.draw(f))?;
+            // One synchronized update per frame: terminals that support it
+            // paint the whole frame at once, so nothing tears mid-redraw.
+            let mut out = std::io::stdout();
+            let _ = crossterm::queue!(out, crossterm::terminal::BeginSynchronizedUpdate);
+            let drawn = term.draw(|f| self.draw(f));
+            let _ = crossterm::execute!(out, crossterm::terminal::EndSynchronizedUpdate);
+            drawn?;
             if self.quit {
                 return Ok(());
             }
-            // Input first, then whatever the engine sent; redraw at least
-            // every 80 ms for the spinners and clocks.
-            if event::poll(Duration::from_millis(0))? {
-                match event::read()? {
-                    Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k),
-                    Event::Mouse(m) => self.mouse(m),
-                    _ => {}
-                }
-                if let Some(text) = self.copied.take() {
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(osc52(&text).as_bytes()).and_then(|_| out.flush());
-                }
-                continue;
-            }
-            match rx.recv_timeout(Duration::from_millis(80)) {
-                Ok(m) => {
-                    self.msg(m);
-                    while let Ok(m) = rx.try_recv() {
-                        self.msg(m);
+            // Input and the engine share one channel, so either wakes the
+            // loop at once; with neither, redraw every 80 ms for the spinners
+            // and clocks. Engine messages and streaming input (wheel, drag,
+            // moves) drain in a batch, so a trackpad flick is one frame, not
+            // hundreds. A click or key acts on a fresh frame: it ends the
+            // batch, and one that arrives mid-batch waits for the next.
+            let mut m = match held.take() {
+                Some(m) => m,
+                None => match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                },
+            };
+            let mut handled_input = false;
+            loop {
+                match m {
+                    Msg::Input(e) => {
+                        let e = e?;
+                        let streaming = is_streaming(&e);
+                        if !streaming && handled_input {
+                            held = Some(Msg::Input(Ok(e)));
+                            break;
+                        }
+                        handled_input = true;
+                        self.input(e);
+                        if !streaming || self.quit {
+                            break;
+                        }
                     }
+                    m => self.msg(m),
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                match rx.try_recv() {
+                    Ok(next) => m = next,
+                    Err(_) => break,
+                }
             }
+        }
+    }
+
+    fn input(&mut self, e: Event) {
+        match e {
+            Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k),
+            Event::Mouse(m) => self.mouse(m),
+            _ => {}
+        }
+        if let Some(text) = self.copied.take() {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(osc52(&text).as_bytes()).and_then(|_| out.flush());
         }
     }
 
@@ -662,6 +748,7 @@ impl App {
             }
             Msg::ChatClear => {
                 self.chat.clear();
+                self.chat_rows.take();
                 self.chat_scroll = 0;
                 // Old answers' live panes go too.
                 self.agents.retain(|a| !is_chat(&a.label) || a.ended.is_none());
@@ -708,6 +795,12 @@ impl App {
                 self.said &= t.open().and_then(|r| r.messages.last()).is_some_and(|m| m.who == Who::You);
                 self.thread = *t;
                 self.fix_sel();
+            }
+            // `run` handles input itself, read errors included.
+            Msg::Input(e) => {
+                if let Ok(e) = e {
+                    self.input(e)
+                }
             }
         }
     }
@@ -1969,9 +2062,9 @@ impl App {
         };
         let input_w = area.width.saturating_sub(6) as usize;
         let mut input_lines: Vec<String> = if self.thread_draft.is_empty() && self.thread_edit.is_none() {
-            vec![format!("{}Ask about it, or pick an answer…", if focused { "▏" } else { "" })]
+            vec![format!("{}Ask about it, or pick an answer…", if focused { CURSOR } else { "" })]
         } else {
-            format!("{}{}", self.thread_draft, if focused { "▏" } else { "" }).split('\n').flat_map(|l| wrap(l, input_w)).collect()
+            format!("{}{}", self.thread_draft, if focused { CURSOR } else { "" }).split('\n').flat_map(|l| wrap(l, input_w)).collect()
         };
         if input_lines.len() > 3 {
             input_lines.drain(..input_lines.len() - 3);
@@ -2174,7 +2267,7 @@ impl App {
     fn draw_chat(&self, f: &mut Frame, area: Rect, pane: bool) {
         let busy = self.chat_busy();
         let input_w = area.width.saturating_sub(6) as usize;
-        let mut input_lines: Vec<String> = format!("{}▏", self.input).split('\n').flat_map(|l| wrap(l, input_w)).collect();
+        let mut input_lines: Vec<String> = format!("{}{CURSOR}", self.input).split('\n').flat_map(|l| wrap(l, input_w)).collect();
         let max_input = if pane { 3 } else { 6 };
         if input_lines.len() > max_input {
             input_lines.drain(..input_lines.len() - max_input);
@@ -2188,47 +2281,32 @@ impl App {
         f.render_widget(block, conv);
         let width = (inner.width as usize).min(CHAT_MAX_WIDTH);
         let muted = Style::new().fg(c(MUTED));
-        let header = |who: &str, at: &str, color: Color| {
-            Line::from(vec![Span::styled("▍ ", Style::new().fg(color)), Span::styled(who.to_string(), Style::new().fg(color).bold()), Span::styled(format!(" · {at}"), muted)])
-        };
-        let mut rows: Vec<Line<'static>> = vec![];
-        for e in &self.chat {
-            let notice = !matches!(e.role.as_str(), "user" | "assistant");
-            if !rows.is_empty() {
-                rows.extend(std::iter::repeat_n(Line::default(), if notice { 1 } else { 2 }));
-            }
-            match e.role.as_str() {
-                "user" => {
-                    rows.push(header("you", &e.at, self.accent));
-                    for l in e.text.lines() {
-                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::from(format!("  {w}"))));
-                    }
-                }
-                "assistant" => {
-                    rows.push(header(&e.who, &e.at, c(INFO)));
-                    rows.extend(markdown_rows_spaced(&e.text, width.saturating_sub(2)));
-                }
-                _ => {
-                    for l in e.text.lines() {
-                        rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::styled(format!("· {w}"), Style::new().fg(c(SOFT)))));
-                    }
-                }
-            }
+        let mut cache = self.chat_rows.borrow_mut();
+        if cache.width != width {
+            *cache = ChatRows { width, entries: vec![] };
         }
+        for (i, e) in self.chat.iter().enumerate().skip(cache.entries.len()) {
+            cache.entries.push(chat_entry_rows(e, i == 0, width, self.accent));
+        }
+        let cached: usize = cache.entries.iter().map(Vec::len).sum();
+        // The live answer changes every frame, so it's never cached.
+        let mut live: Vec<Line<'static>> = vec![];
         if let Some(a) = busy {
-            if !rows.is_empty() {
-                rows.extend([Line::default(), Line::default()]);
+            if cached > 0 {
+                live.extend([Line::default(), Line::default()]);
             }
-            rows.push(Line::styled(format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
+            live.push(Line::styled(format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
             for l in a.lines.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                rows.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
+                live.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
             }
         }
+        let total = cached + live.len();
         let height = inner.height as usize;
-        let shown = tail(&rows, height, self.chat_scroll).to_vec();
-        f.render_widget(Paragraph::new(shown), inner);
-        let top = rows.len().saturating_sub(height).saturating_sub(self.chat_scroll);
-        scrollbar(f, border_column(conv, inner), rows.len(), top, self.accent, true);
+        let shown = tail_range(total, height, self.chat_scroll);
+        let top = shown.start;
+        let rows = cache.entries.iter().flatten().chain(&live).skip(shown.start).take(shown.len()).cloned().collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(rows), inner);
+        scrollbar(f, border_column(conv, inner), total, top, self.accent, true);
 
         let hint = match busy {
             Some(a) => format!(" {} is answering… ", a.agent),
@@ -2246,6 +2324,38 @@ impl App {
 
 /// Chat lines wrap at this many columns so prose stays readable on wide terminals.
 const CHAT_MAX_WIDTH: usize = 100;
+
+/// One chat entry's rows at `width`, led by the gap that parts it from the
+/// entry above unless it's the first.
+fn chat_entry_rows(e: &ChatEntry, first: bool, width: usize, accent: Color) -> Vec<Line<'static>> {
+    let muted = Style::new().fg(c(MUTED));
+    let header = |who: &str, color: Color| {
+        Line::from(vec![Span::styled("▍ ", Style::new().fg(color)), Span::styled(who.to_string(), Style::new().fg(color).bold()), Span::styled(format!(" · {}", e.at), muted)])
+    };
+    let notice = !matches!(e.role.as_str(), "user" | "assistant");
+    let mut rows = vec![];
+    if !first {
+        rows.extend(std::iter::repeat_n(Line::default(), if notice { 1 } else { 2 }));
+    }
+    match e.role.as_str() {
+        "user" => {
+            rows.push(header("you", accent));
+            for l in e.text.lines() {
+                rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::from(format!("  {w}"))));
+            }
+        }
+        "assistant" => {
+            rows.push(header(&e.who, c(INFO)));
+            rows.extend(markdown_rows_spaced(&e.text, width.saturating_sub(2)));
+        }
+        _ => {
+            for l in e.text.lines() {
+                rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::styled(format!("· {w}"), Style::new().fg(c(SOFT)))));
+            }
+        }
+    }
+    rows
+}
 
 /// Light markdown for answers: headings, bullet and numbered lists with
 /// hanging indents, quotes, `**bold**`, `` `code` ``, fenced code blocks and
@@ -2295,17 +2405,20 @@ fn markdown_rows_with(text: &str, width: usize, spaced: bool) -> Vec<Line<'stati
             gap(&mut rows, "|", next);
             continue;
         }
-        if l.trim_start().starts_with("```") {
+        if let Some(lang) = l.trim_start().strip_prefix("```") {
             fence = !fence;
-            rows.push(Line::styled(format!("  {}", if fence { "┌──" } else { "└──" }), muted));
+            let edge = if fence { format!("  ┌── {}", lang.trim()) } else { "  └──".into() };
+            rows.push(Line::styled(edge.trim_end().to_string(), muted));
             if !fence {
                 gap(&mut rows, l, next);
             }
             continue;
         }
         if fence {
-            for w in wrap(l, width.saturating_sub(2).max(1)) {
-                rows.push(Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, Style::new().fg(c(WARN)))]));
+            // Continuation rows get a dashed gutter, so a wrapped line reads as one.
+            for (i, w) in code_rows(l, width.saturating_sub(2).max(1)).into_iter().enumerate() {
+                let gutter = if i == 0 { "  │ " } else { "  ┆ " };
+                rows.push(Line::from(vec![Span::styled(gutter, muted), Span::styled(w, Style::new().fg(c(WARN)))]));
             }
             continue;
         }
@@ -2617,7 +2730,7 @@ impl Modal {
         let body_lines: Vec<String> = if body.is_empty() { vec![] } else { body.lines().flat_map(|l| wrap(l, inner_w)).collect() };
         let input_lines: Vec<String> = match &self.input {
             Some(buf) => {
-                let mut v: Vec<String> = format!("{buf}▏").split('\n').flat_map(|l| wrap(l, inner_w.saturating_sub(2))).collect();
+                let mut v: Vec<String> = format!("{buf}{CURSOR}").split('\n').flat_map(|l| wrap(l, inner_w.saturating_sub(2))).collect();
                 if matches!(self.req, Request::Multiline { .. }) && v.len() < 4 {
                     v.resize(4, String::new());
                 }
@@ -2883,6 +2996,26 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 /// Greedy word wrap by characters; words longer than the width are split.
+/// Splits a code line into rows of at most `width` columns, keeping every
+/// space where it was (indentation, alignment in diagrams) and breaking
+/// mid-word rather than at spaces. Tabs become four spaces.
+fn code_rows(s: &str, width: usize) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut used = 0;
+    for ch in s.replace('\t', "    ").chars() {
+        let w = Span::raw(ch.to_string()).width();
+        if used + w > width && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(ch);
+        used += w;
+    }
+    out.push(cur);
+    out
+}
+
 fn wrap(s: &str, width: usize) -> Vec<String> {
     let cells: Vec<(char, Style)> = s.chars().map(|ch| (ch, Style::new())).collect();
     wrap_styled(&cells, width).into_iter().map(|l| l.into_iter().map(|c| c.0).collect()).collect()
@@ -2956,9 +3089,13 @@ fn clamp(p: Position, r: Rect) -> Position {
 
 /// The last `height` items, `back` items up from the end.
 fn tail<T>(v: &[T], height: usize, back: usize) -> &[T] {
-    let end = v.len().saturating_sub(back.min(v.len().saturating_sub(height.min(v.len()))));
-    let start = end.saturating_sub(height);
-    &v[start..end]
+    &v[tail_range(v.len(), height, back)]
+}
+
+/// The rows [`tail`] shows out of `len`.
+fn tail_range(len: usize, height: usize, back: usize) -> std::ops::Range<usize> {
+    let end = len.saturating_sub(back.min(len.saturating_sub(height.min(len))));
+    end.saturating_sub(height)..end
 }
 
 #[cfg(test)]
@@ -2989,6 +3126,16 @@ mod tests {
     }
 
     #[test]
+    fn code_blocks_keep_whitespace_name_the_language_and_break_mid_word() {
+        let text = "```rust\nfn main() {\n    let  x = 1;\n\tgo();\n}\n```";
+        assert_eq!(markdown_text(text, 40), ["  ┌── rust", "  │ fn main() {", "  │     let  x = 1;", "  │     go();", "  │ }", "  └──"]);
+        // A diagram wider than the pane: cut at the edge, no reflow at spaces.
+        assert_eq!(markdown_text("```\n├─ yes → handle\n```", 10), ["  ┌──", "  │ ├─ yes →", "  ┆  handle", "  └──"]);
+        // Wide characters count as two columns.
+        assert_eq!(code_rows("日本語", 4), ["日本", "語"]);
+    }
+
+    #[test]
     fn markdown_bullets_wrap_under_their_text() {
         assert_eq!(markdown_text("- one two three four", 10), ["  • one two", "    three", "    four"]);
         assert_eq!(markdown_text("12. alpha beta", 10), ["  12. alpha", "      beta"]);
@@ -3006,7 +3153,7 @@ mod tests {
     fn agent_panes_render_markdown_but_keep_tool_lines() {
         let text: Vec<String> = ["## Plan", "- **one**", "```json", "{\"a\": 1}", "```", "⚙ Bash ls"].map(String::from).to_vec();
         let rows: Vec<String> = agent_rows(&text, 40, true).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
-        assert_eq!(rows, ["Plan", "• one", "┌──", "│ {\"a\": 1}", "└──", "⚙ Bash ls"]);
+        assert_eq!(rows, ["Plan", "• one", "┌── json", "│ {\"a\": 1}", "└──", "⚙ Bash ls"]);
         let raw: Vec<String> = agent_rows(&text, 40, false).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(raw[0], "## Plan");
     }
@@ -3697,6 +3844,27 @@ mod render_tests {
             assert!(s.contains(needle), "missing {needle:?}\n{s}");
         }
         assert!(!s.contains("## Offset"), "headings render without their #");
+    }
+
+    #[test]
+    fn the_chat_shows_new_messages_rewraps_on_resize_and_forgets_on_clear() {
+        let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa";
+        app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: long.into() });
+        let wide = screen(&app, 160, 30);
+        assert!(wide.contains(long), "{wide}");
+        app.msg(Msg::Chat { role: "assistant".into(), who: "claude".into(), text: "first answer".into() });
+        assert!(screen(&app, 160, 30).contains("first answer"));
+        // Narrower than the line: it wraps at the new width.
+        let narrow = screen(&app, 70, 30);
+        assert!(!narrow.contains(long) && narrow.contains("lima mike november oscar papa") && narrow.contains("first answer"), "{narrow}");
+        // Same count of entries after the clear, different text.
+        app.msg(Msg::ChatClear);
+        app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: "fresh question".into() });
+        app.msg(Msg::Chat { role: "assistant".into(), who: "claude".into(), text: "fresh answer".into() });
+        let s = screen(&app, 70, 30);
+        assert!(s.contains("fresh question") && s.contains("fresh answer") && !s.contains("first answer") && !s.contains("alpha"), "{s}");
     }
 
     #[test]
@@ -4779,11 +4947,11 @@ mod render_tests {
         key(app, KeyCode::Enter);
     }
 
-    /// What the Message box shows: the text before the `▏` cursor, on the
+    /// What the Message box shows: the text before the `█` cursor, on the
     /// box's last line.
     fn message_box(s: &str) -> String {
-        let l = s.lines().rfind(|l| l.contains('▏')).unwrap_or_else(|| panic!("no Message box\n{s}"));
-        let before = &l[..l.find('▏').unwrap()];
+        let l = s.lines().rfind(|l| l.contains('█')).unwrap_or_else(|| panic!("no Message box\n{s}"));
+        let before = &l[..l.find('█').unwrap()];
         before.rsplit("│ ").next().unwrap().to_string()
     }
 
