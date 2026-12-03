@@ -457,7 +457,7 @@ fn presets() -> BTreeMap<String, AgentConfig> {
         "copilot".into(),
         AgentConfig {
             command: "copilot".into(),
-            args: s(&["-p", "{prompt}", "--allow-all-tools"]),
+            args: s(&["-p", "{prompt}", "--allow-all-tools", "--add-dir", "{cwd}", "--add-dir", "{config_dir}"]),
             readonly_args: None,
             prompt_via: PromptVia::Arg,
             output: OutputFormat::Text,

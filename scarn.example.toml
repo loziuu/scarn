@@ -20,6 +20,7 @@ default_agent = "claude"
 
 # Override a preset or add any CLI. The prompt goes in via stdin (default),
 # as an argument ("arg": `{prompt}` in args) or as a file ("file": `{prompt_file}`).
+# `{cwd}` (the run directory) and `{config_dir}` (scarn's config directory) also expand in args.
 # The agent's stdout must end with the step's ```json result block.
 # `resume` (args put first, `{session_id}` filled in) lets the chat continue the
 # agent's own session instead of replaying the conversation each turn.

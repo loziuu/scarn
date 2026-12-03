@@ -107,11 +107,19 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         _ => &inv.agent.args,
     };
     let prompt_file = inv.prompt_file.to_string_lossy();
+    let cwd = inv.cwd.to_string_lossy();
+    let cfg_dir = crate::config::config_dir();
+    let cfg_dir = cfg_dir.to_string_lossy();
     let args: Vec<String> = inv
         .extra_args
         .iter()
         .chain(base.iter())
-        .map(|a| a.replace("{prompt_file}", &prompt_file).replace("{prompt}", inv.prompt))
+        .map(|a| {
+            a.replace("{prompt_file}", &prompt_file)
+                .replace("{cwd}", &cwd)
+                .replace("{config_dir}", &cfg_dir)
+                .replace("{prompt}", inv.prompt)
+        })
         .collect();
 
     let mut cmd = Command::new(&inv.agent.command);
