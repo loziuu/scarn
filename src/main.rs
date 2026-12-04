@@ -98,13 +98,31 @@ enum Cmd {
         #[arg(short = 'k', long)]
         top_k: Option<usize>,
     },
-    /// Search this project's earlier chats: the best-matching turns, whole.
+    /// This project's earlier chats: search their turns, list them, read
+    /// one whole, or query them with read-only SQL.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["query", "chats", "chat", "sql"])))]
     Mem {
-        #[arg(required = true, num_args = 1..)]
+        /// Words to search for: the best-matching turns, a snippet of each.
+        #[arg(num_args = 1..)]
         query: Vec<String>,
-        /// How many turns to print (at least 1).
-        #[arg(short = 'n', long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        /// How many turns a search prints (at least 1).
+        #[arg(short = 'n', long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["chats", "chat", "sql"])]
         limit: u32,
+        /// A search prints each turn whole instead of a snippet.
+        #[arg(long, conflicts_with_all = ["chats", "chat", "sql"])]
+        full: bool,
+        /// List this project's chats, the latest first.
+        #[arg(long)]
+        chats: bool,
+        /// Print one chat's turns, whole, in order.
+        #[arg(long, value_name = "ID")]
+        chat: Option<i64>,
+        /// With --chat: only these turns (N, A-B or A-).
+        #[arg(long, value_name = "RANGE", requires = "chat", conflicts_with_all = ["query", "chats", "sql"])]
+        turns: Option<db::TurnRange>,
+        /// Run one read-only SQL query over a copy of this project's chats.
+        #[arg(long, value_name = "SELECT")]
+        sql: Option<String>,
     },
     /// List the tools scarn tells agents about, show one, or run one.
     #[command(args_conflicts_with_subcommands = true)]
@@ -170,7 +188,23 @@ fn real_main() -> Result<()> {
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
         Cmd::Rename { slug, name } => rename_work(&cwd, &slug, &name.join(" ")),
         Cmd::Kb { query, top_k } => kb_search(&cwd, &query.join(" "), top_k),
-        Cmd::Mem { query, limit } => mem_search(&cwd, &query.join(" "), limit),
+        Cmd::Mem { query, limit, full, chats, chat, turns, sql } => {
+            let root = git::root(&cwd).context("scarn mem reads a project's chats: run it inside a git repository")?;
+            let out = match (chats, chat, sql) {
+                (true, _, _) => render_chats(&db::Db::open()?.chats(&root, None, i64::MAX, 0)?),
+                (_, Some(id), _) => match db::Db::open()?.chat_turns(&root, id, turns)? {
+                    Some((rows, total)) => render_chat(id, &rows, total, turns),
+                    None => anyhow::bail!("this project has no chat {id}: scarn mem --chats lists them"),
+                },
+                (_, _, Some(sql)) => {
+                    db::Db::open()?; // the store exists and its schema is current
+                    render_table(&db::readonly_query(&db::path(), &root, &sql, MEM_SQL_ROWS)?)
+                }
+                _ => render_hits(&db::Db::open()?.search(&root, &query.join(" "), limit.into())?, full),
+            };
+            print!("{out}");
+            Ok(())
+        }
         Cmd::Tools { run, name } => tools_cmd(&cwd, run, name),
         Cmd::Init => init(),
         Cmd::Doctor => doctor(&cwd),
@@ -415,29 +449,115 @@ fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result
     Ok(())
 }
 
-/// `scarn mem "<query>"`: plain text, its main reader is an agent.
-fn mem_search(cwd: &Path, query: &str, limit: u32) -> Result<()> {
-    let root = git::root(cwd).context("scarn mem searches a project's chats: run it inside a git repository")?;
-    let hits = db::Db::open()?.search(&root, query, limit.into())?;
-    print!("{}", render_hits(&hits));
-    Ok(())
+/// The most rows `scarn mem --sql` prints.
+const MEM_SQL_ROWS: usize = 200;
+
+/// A stored time as `YYYY-MM-DD HH:MM`, or whole when it can't be cut.
+fn short_time(at: &str) -> String {
+    at.get(..16).unwrap_or(at).replace('T', " ")
 }
 
-/// Each hit under a one-line header, its text whole.
-fn render_hits(hits: &[db::Hit]) -> String {
+/// `scarn mem --chats`: one line per chat, its first message cut short.
+/// Plain text, like every `scarn mem` output: its main reader is an agent.
+fn render_chats(chats: &[db::ChatRow]) -> String {
+    if chats.is_empty() {
+        return "This project has no stored chats.\n".into();
+    }
+    let mut out = String::new();
+    for c in chats {
+        let first = c.preview.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let cut: String = first.chars().take(100).collect();
+        let more = if cut.len() < first.len() || c.preview.trim().lines().count() > 1 { "…" } else { "" };
+        let turns = if c.turns == 1 { "1 turn".to_string() } else { format!("{} turns", c.turns) };
+        out.push_str(&format!("chat {} · last {} · {turns} · {cut}{more}\n", c.id, short_time(&c.last_at)));
+    }
+    out.push_str(&format!("{} chats. Read one whole: scarn mem --chat <id>\n", chats.len()));
+    out
+}
+
+/// `scarn mem --chat <id> [--turns <range>]`: each turn whole, in order,
+/// under a header; with a range, a last line saying which turns of how
+/// many these are.
+fn render_chat(id: i64, turns: &[db::TurnRow], total: i64, range: Option<db::TurnRange>) -> String {
+    let count = |n: i64| if n == 1 { "1 turn".to_string() } else { format!("{n} turns") };
+    if turns.is_empty() {
+        return match range {
+            Some(r) if total > 0 => format!("Chat {id} has {}; none in {r}.\n", count(total)),
+            _ => format!("Chat {id} has no turns.\n"),
+        };
+    }
+    let mut out = String::new();
+    for (i, t) in turns.iter().enumerate() {
+        let who = if t.role == "user" { "user".to_string() } else { format!("{} ({})", t.role, t.who) };
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("--- chat {id} turn {} · {} · {who}\n", t.seq, short_time(&t.at)));
+        out.push_str(t.text.trim_end());
+        out.push('\n');
+    }
+    if range.is_some() {
+        let (first, last) = (turns[0].seq, turns[turns.len() - 1].seq);
+        let shown = if first == last { format!("Turn {first}") } else { format!("Turns {first}-{last}") };
+        out.push_str(&format!("\n{shown} of {}.\n", count(total)));
+    }
+    out
+}
+
+/// `scarn mem --sql`: each row under a header, one `column: value` per
+/// line (values whole, newlines kept), then how many rows there were.
+fn render_table(t: &db::Table) -> String {
+    let mut out = String::new();
+    for (i, row) in t.rows.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("--- row {}\n", i + 1));
+        for (col, v) in t.columns.iter().zip(row) {
+            out.push_str(&format!("{col}: {}\n", v.as_deref().map(str::trim_end).unwrap_or("NULL")));
+        }
+    }
+    if t.more {
+        out.push_str(&format!("\nStopped at {} rows: add a LIMIT or narrow the query.\n", t.rows.len()));
+    } else {
+        let rows = match t.rows.len() {
+            0 => "No rows.".to_string(),
+            1 => "1 row.".into(),
+            n => format!("{n} rows."),
+        };
+        out.push_str(if t.rows.is_empty() { "" } else { "\n" });
+        out.push_str(&rows);
+        out.push('\n');
+    }
+    out
+}
+
+/// Each hit under a one-line header: its snippet on one line, or with
+/// `full` its text whole. Snippets end with how to read more.
+fn render_hits(hits: &[db::Hit], full: bool) -> String {
     if hits.is_empty() {
         return "No turn of this project's chats matches.\n".into();
     }
     let mut out = String::new();
     for (i, h) in hits.iter().enumerate() {
-        let at = h.at.get(..16).unwrap_or(&h.at).replace('T', " ");
+        let at = short_time(&h.at);
         let who = if h.role == "user" { "user".to_string() } else { format!("{} ({})", h.role, h.who) };
-        if i > 0 {
+        if i > 0 && full {
             out.push('\n');
         }
         out.push_str(&format!("--- {}. score {:.2} · {at} · chat {} turn {} · {who}\n", i + 1, h.score, h.chat_id, h.seq));
-        out.push_str(h.text.trim_end());
+        if full {
+            out.push_str(h.text.trim_end());
+        } else {
+            out.push_str(&h.snippet.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
         out.push('\n');
+    }
+    if !full {
+        out.push_str(
+            "\nSnippets, matches in «». Read around a hit: scarn mem --chat <id> --turns <from>-<to>; \
+             every hit whole: add --full.\n",
+        );
     }
     out
 }
@@ -549,7 +669,7 @@ mod tests {
     #[test]
     fn mem_takes_a_query_and_a_limit() {
         let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
-            Some(Cmd::Mem { query, limit }) => (query, limit),
+            Some(Cmd::Mem { query, limit, .. }) => (query, limit),
             _ => panic!("not mem: {a:?}"),
         };
         assert_eq!(parse(&["scarn", "mem", "cursor", "pagination"]), (vec!["cursor".into(), "pagination".into()], 5));
@@ -564,39 +684,143 @@ mod tests {
     }
 
     #[test]
+    fn mem_lists_reads_or_queries_one_thing_at_a_time() {
+        let mem = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Some(Cmd::Mem { query, chats, chat, sql, .. }) => (query, chats, chat, sql),
+            _ => panic!("not mem: {a:?}"),
+        };
+        assert_eq!(mem(&["scarn", "mem", "--chats"]), (vec![], true, None, None));
+        assert_eq!(mem(&["scarn", "mem", "--chat", "7"]), (vec![], false, Some(7), None));
+        assert_eq!(mem(&["scarn", "mem", "--sql", "SELECT 1"]), (vec![], false, None, Some("SELECT 1".into())));
+        assert_eq!(mem(&["scarn", "mem", "chats"]).0, vec!["chats".to_string()], "a word, not a flag: still a search");
+        for bad in [
+            &["scarn", "mem", "--chats", "word"][..],
+            &["scarn", "mem", "--chat", "1", "--chats"],
+            &["scarn", "mem", "--sql", "SELECT 1", "--chat", "1"],
+            &["scarn", "mem", "-n", "3", "--chats"],
+            &["scarn", "mem", "-n", "3", "--sql", "SELECT 1"],
+            &["scarn", "mem", "--chat", "x"],
+            &["scarn", "mem", "--chat"],
+            &["scarn", "mem", "--sql"],
+            &["scarn", "mem", "-n", "3"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mem_renders_chats_a_chat_and_a_table_as_plain_text() {
+        let row = |id, turns, preview: &str| db::ChatRow { id, dir: "/w".into(), last_at: "2026-12-04T10:00:05+01:00".into(), turns, preview: preview.into() };
+        let long = "x".repeat(150);
+        assert_eq!(
+            render_chats(&[row(3, 1, "\n  first line  \nsecond"), row(1, 4, &long), row(2, 2, "short")]),
+            format!(
+                "chat 3 · last 2026-12-04 10:00 · 1 turn · first line…\nchat 1 · last 2026-12-04 10:00 · 4 turns · {}…\nchat 2 · last 2026-12-04 10:00 · 2 turns · short\n3 chats. Read one whole: scarn mem --chat <id>\n",
+                "x".repeat(100)
+            )
+        );
+        assert_eq!(render_chats(&[]), "This project has no stored chats.\n");
+        assert!(render_chats(&[row(1, 1, &"ż".repeat(120))]).contains(&format!("{}…", "ż".repeat(100))), "cut on characters");
+
+        let turn = |seq, role: &str, text: &str| db::TurnRow { seq, role: role.into(), who: if role == "user" { "you".into() } else { "claude".into() }, at: "2026-12-04T10:00:05+01:00".into(), text: text.into() };
+        assert_eq!(
+            render_chat(7, &[turn(1, "user", "q\n"), turn(2, "assistant", "a\nb\n\n")], 2, None),
+            "--- chat 7 turn 1 · 2026-12-04 10:00 · user\nq\n\n--- chat 7 turn 2 · 2026-12-04 10:00 · assistant (claude)\na\nb\n"
+        );
+        assert_eq!(render_chat(7, &[], 0, None), "Chat 7 has no turns.\n");
+        let range = |s: &str| Some(s.parse::<db::TurnRange>().unwrap());
+        assert_eq!(
+            render_chat(7, &[turn(2, "user", "q"), turn(3, "assistant", "a")], 9, range("2-3")),
+            "--- chat 7 turn 2 · 2026-12-04 10:00 · user\nq\n\n--- chat 7 turn 3 · 2026-12-04 10:00 · assistant (claude)\na\n\nTurns 2-3 of 9 turns.\n"
+        );
+        assert!(render_chat(7, &[turn(5, "user", "q")], 9, range("5-")).ends_with("\nq\n\nTurn 5 of 9 turns.\n"), "the turns shown, not the range asked");
+        assert_eq!(render_chat(7, &[], 9, range("20-")), "Chat 7 has 9 turns; none in 20-.\n");
+        assert_eq!(render_chat(7, &[], 1, range("4")), "Chat 7 has 1 turn; none in 4.\n");
+        assert_eq!(render_chat(7, &[], 0, range("4")), "Chat 7 has no turns.\n");
+
+        let table = |rows: Vec<Vec<Option<&str>>>, more| db::Table {
+            columns: vec!["id".into(), "text".into()],
+            rows: rows.into_iter().map(|r| r.into_iter().map(|v| v.map(String::from)).collect()).collect(),
+            more,
+        };
+        assert_eq!(
+            render_table(&table(vec![vec![Some("1"), Some("a\nb\n")], vec![Some("2"), None]], false)),
+            "--- row 1\nid: 1\ntext: a\nb\n\n--- row 2\nid: 2\ntext: NULL\n\n2 rows.\n"
+        );
+        assert_eq!(render_table(&table(vec![vec![Some("1"), Some("x")]], false)), "--- row 1\nid: 1\ntext: x\n\n1 row.\n");
+        assert_eq!(render_table(&table(vec![], false)), "No rows.\n");
+        assert!(render_table(&table(vec![vec![Some("1"), Some("x")]], true)).ends_with("\n\nStopped at 1 rows: add a LIMIT or narrow the query.\n"));
+    }
+
+    #[test]
     fn mem_headers_take_any_time_whole_when_it_cant_be_cut() {
-        let hit = |at: &str, text: &str| db::Hit { chat_id: 1, seq: 1, role: "user".into(), who: "you".into(), at: at.into(), text: text.into(), score: 1.0 };
-        let header = |at: &str| render_hits(&[hit(at, "x")]).lines().next().unwrap().to_string();
+        let hit = |at: &str, text: &str| db::Hit { chat_id: 1, seq: 1, role: "user".into(), who: "you".into(), at: at.into(), text: text.into(), snippet: text.into(), score: 1.0 };
+        let header = |at: &str| render_hits(&[hit(at, "x")], true).lines().next().unwrap().to_string();
         assert_eq!(header("then"), "--- 1. score 1.00 · then · chat 1 turn 1 · user", "shorter than 16 bytes");
         assert_eq!(header(""), "--- 1. score 1.00 ·  · chat 1 turn 1 · user");
         assert_eq!(header("2026-12-04T10:0ż5"), "--- 1. score 1.00 · 2026-12-04 10:0ż5 · chat 1 turn 1 · user", "byte 16 inside a character");
         assert_eq!(header("ż026-12-04T10:00:05"), "--- 1. score 1.00 · ż026-12-04 10:0 · chat 1 turn 1 · user", "a multibyte character before a boundary at 16");
         assert_eq!(header("2026-12-04T10:00"), "--- 1. score 1.00 · 2026-12-04 10:00 · chat 1 turn 1 · user", "exactly 16 bytes");
         for text in ["a\r\n", "a\n\n\n", "a \t\r\n\r\n", "a"] {
-            assert_eq!(render_hits(&[hit("then", text)]).split_once('\n').unwrap().1, "a\n", "{text:?}");
+            assert_eq!(render_hits(&[hit("then", text)], true).split_once('\n').unwrap().1, "a\n", "{text:?}");
         }
-        let two = render_hits(&[hit("then", "a\r\n\r\n"), hit("then", "b\n\n")]);
+        let two = render_hits(&[hit("then", "a\r\n\r\n"), hit("then", "b\n\n")], true);
         assert!(two.ends_with("\na\n\n--- 2. score 1.00 · then · chat 1 turn 1 · user\nb\n"), "{two}");
     }
 
     #[test]
-    fn mem_prints_each_turn_whole_under_a_header() {
-        let hit = |seq, role: &str, text: &str| db::Hit {
+    fn mem_prints_a_snippet_per_hit_or_each_turn_whole_under_a_header() {
+        let hit = |seq, role: &str, text: &str, snippet: &str| db::Hit {
             chat_id: 7,
             seq,
             role: role.into(),
             who: if role == "user" { "you".into() } else { "claude".into() },
             at: "2026-12-04T10:00:05+01:00".into(),
             text: text.into(),
+            snippet: snippet.into(),
             score: 3.2189,
         };
-        let out = render_hits(&[hit(2, "assistant", "line one\nline two\n"), hit(1, "user", "the question")]);
+        let hits = [hit(2, "assistant", "line one\nline two\n", "…line «two»\n  more…"), hit(1, "user", "the question", "the «question»")];
+        let out = render_hits(&hits, true);
         assert_eq!(
             out,
             "--- 1. score 3.22 · 2026-12-04 10:00 · chat 7 turn 2 · assistant (claude)\nline one\nline two\n\n--- 2. score 3.22 · 2026-12-04 10:00 · chat 7 turn 1 · user\nthe question\n"
         );
         assert!(!out.contains('\x1b'));
-        assert_eq!(render_hits(&[]), "No turn of this project's chats matches.\n");
+        let snippets = render_hits(&hits, false);
+        assert_eq!(
+            snippets,
+            "--- 1. score 3.22 · 2026-12-04 10:00 · chat 7 turn 2 · assistant (claude)\n…line «two» more…\n--- 2. score 3.22 · 2026-12-04 10:00 · chat 7 turn 1 · user\nthe «question»\n\n\
+             Snippets, matches in «». Read around a hit: scarn mem --chat <id> --turns <from>-<to>; every hit whole: add --full.\n",
+            "one line each"
+        );
+        for full in [true, false] {
+            assert_eq!(render_hits(&[], full), "No turn of this project's chats matches.\n");
+        }
+    }
+
+    #[test]
+    fn mem_search_takes_full_and_chat_takes_turns() {
+        let mem = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Some(Cmd::Mem { full, chat, turns, .. }) => (full, chat, turns),
+            _ => panic!("not mem: {a:?}"),
+        };
+        assert_eq!(mem(&["scarn", "mem", "cursor"]), (false, None, None), "snippets by default");
+        assert_eq!(mem(&["scarn", "mem", "--full", "cursor"]), (true, None, None));
+        assert_eq!(mem(&["scarn", "mem", "--chat", "7", "--turns", "3-8"]), (false, Some(7), Some(db::TurnRange { from: 3, to: Some(8) })));
+        assert_eq!(mem(&["scarn", "mem", "--chat", "7", "--turns", "3-"]).2, Some(db::TurnRange { from: 3, to: None }));
+        for bad in [
+            &["scarn", "mem", "--turns", "3"][..],
+            &["scarn", "mem", "--turns", "3", "word"],
+            &["scarn", "mem", "--chat", "7", "--turns", "8-3"],
+            &["scarn", "mem", "--chat", "7", "--turns", "0"],
+            &["scarn", "mem", "--chat", "7", "--turns"],
+            &["scarn", "mem", "--chat", "7", "--full"],
+            &["scarn", "mem", "--chats", "--full"],
+            &["scarn", "mem", "--full"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -123,8 +123,232 @@ pub struct Hit {
     pub at: String,
     /// The whole turn.
     pub text: String,
+    /// The best-matching part of the turn (FTS5 `snippet`, at most
+    /// `SNIPPET_TOKENS` tokens), matches between `«` and `»`, `…` where
+    /// text was left out.
+    pub snippet: String,
     /// BM25, higher is better.
     pub score: f64,
+}
+
+/// How many tokens a search hit's snippet holds at most (FTS5 allows 64).
+pub const SNIPPET_TOKENS: i64 = 48;
+
+/// Turns `from..=to` of a chat, counted by `seq` (from 1); no `to` means
+/// to the last turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnRange {
+    pub from: i64,
+    pub to: Option<i64>,
+}
+
+impl std::fmt::Display for TurnRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.to {
+            Some(to) if to == self.from => write!(f, "{to}"),
+            Some(to) => write!(f, "{}-{to}", self.from),
+            None => write!(f, "{}-", self.from),
+        }
+    }
+}
+
+impl std::str::FromStr for TurnRange {
+    type Err = String;
+
+    /// `N`, `A-B` or `A-` (to the end), turns counted from 1.
+    fn from_str(s: &str) -> Result<TurnRange, String> {
+        let bad = || format!("`{s}` isn't a turn range: use N, A-B or A- (turns count from 1)");
+        let num = |n: &str| n.trim().parse::<i64>().ok().filter(|&n| n >= 1).ok_or_else(bad);
+        let r = match s.split_once('-') {
+            None => {
+                let n = num(s)?;
+                TurnRange { from: n, to: Some(n) }
+            }
+            Some((a, b)) if b.trim().is_empty() => TurnRange { from: num(a)?, to: None },
+            Some((a, b)) => TurnRange { from: num(a)?, to: Some(num(b)?) },
+        };
+        if r.to.is_some_and(|to| to < r.from) {
+            return Err(format!("`{s}`: the range ends before it starts"));
+        }
+        Ok(r)
+    }
+}
+
+/// A turn of one chat, as `scarn mem --chat` prints it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnRow {
+    pub seq: i64,
+    pub role: String,
+    pub who: String,
+    /// RFC 3339.
+    pub at: String,
+    pub text: String,
+}
+
+/// What a read-only query (`readonly_query`) returned: its column names
+/// and rows, each value as text (`None` for NULL).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Table {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    /// There were more rows than the limit.
+    pub more: bool,
+}
+
+/// What `scarn mem --sql` queries, one project's copy of the store. The
+/// tool's details repeat it for the agent.
+pub const SANDBOX_SCHEMA: &str = "CREATE TABLE chats (
+    id          INTEGER PRIMARY KEY,
+    dir         TEXT NOT NULL,       -- the chat's folder
+    started_at  TEXT NOT NULL        -- RFC 3339
+);
+CREATE TABLE turns (
+    id          INTEGER PRIMARY KEY,
+    chat_id     INTEGER NOT NULL,    -- chats.id
+    seq         INTEGER NOT NULL,    -- 1, 2, … within the chat
+    role        TEXT NOT NULL,       -- user | assistant | summary
+    who         TEXT NOT NULL,       -- you, or the agent's name
+    text        TEXT NOT NULL,
+    at          TEXT NOT NULL,       -- RFC 3339
+    cost        REAL,                -- assistant and summary turns: what the run spent
+    credits     REAL,
+    input       INTEGER,
+    output      INTEGER,
+    cache_read  INTEGER,
+    cache_write INTEGER,
+    session_id  TEXT
+);
+CREATE TABLE agent_sessions (
+    chat_id     INTEGER NOT NULL,
+    agent       TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    started_at  TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE turns_fts USING fts5(
+    text, content = 'turns', content_rowid = 'id',
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);";
+
+/// How long a read-only query may run before it's stopped.
+const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Runs one read-only SQL query over `project`'s chats in the store at
+/// `file`, returning at most `max_rows` rows.
+///
+/// The query never sees the store. The project's rows are copied into an
+/// in-memory database (`SANDBOX_SCHEMA`) through a read-only attachment,
+/// which is detached before the query is prepared. The query then runs
+/// under further locks: `query_only`, no attachments, an authorizer that
+/// allows only reading (SELECT, reads, functions, recursive CTEs), a
+/// statement SQLite itself calls read-only, one statement only, and a
+/// time limit.
+pub fn readonly_query(file: &Path, project: &Path, sql: &str, max_rows: usize) -> Result<Table> {
+    use rusqlite::OpenFlags;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use rusqlite::limits::Limit;
+
+    if !file.exists() {
+        anyhow::bail!("no chats are stored yet ({} doesn't exist)", file.display());
+    }
+    let mut conn = Connection::open_with_flags(
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute("ATTACH DATABASE ?1 AS store", [format!("file:{}?mode=ro", uri_path(file))])
+        .with_context(|| format!("opening {} read-only", file.display()))?;
+    conn.execute_batch(SANDBOX_SCHEMA)?;
+    {
+        // One read transaction over the store: a consistent snapshot.
+        let tx = conn.transaction()?;
+        let p = project.to_string_lossy();
+        tx.execute("INSERT INTO chats (id, dir, started_at) SELECT id, dir, started_at FROM store.chats WHERE project = ?1", [&p])?;
+        tx.execute(
+            "INSERT INTO turns (id, chat_id, seq, role, who, text, at, cost, credits, input, output, cache_read, cache_write, session_id)
+             SELECT t.id, t.chat_id, t.seq, t.role, t.who, t.text, t.at, t.cost, t.credits, t.input, t.output, t.cache_read, t.cache_write, t.session_id
+             FROM store.turns t JOIN store.chats c ON c.id = t.chat_id WHERE c.project = ?1",
+            [&p],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_sessions (chat_id, agent, session_id, started_at)
+             SELECT s.chat_id, s.agent, s.session_id, s.started_at
+             FROM store.agent_sessions s JOIN store.chats c ON c.id = s.chat_id WHERE c.project = ?1",
+            [&p],
+        )?;
+        tx.execute("INSERT INTO turns_fts (turns_fts) VALUES ('rebuild')", [])?;
+        tx.commit()?;
+    }
+    conn.execute("DETACH DATABASE store", [])?;
+
+    conn.pragma_update(None, "query_only", true)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } | AuthAction::Recursive => Authorization::Allow,
+        // FTS5 reads it to see whether its cache is stale.
+        AuthAction::Pragma { pragma_name: "data_version", pragma_value: None } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }))?;
+    let started = std::time::Instant::now();
+    conn.progress_handler(10_000, Some(move || started.elapsed() > QUERY_TIMEOUT))?;
+
+    let readonly_only = "only one read-only query runs: SELECT, WITH … SELECT or VALUES";
+    let mut stmt = conn.prepare(sql).map_err(|e| match e {
+        rusqlite::Error::MultipleStatement => anyhow::anyhow!("{readonly_only}, not several statements"),
+        e if e.to_string().contains("not authorized") => anyhow::anyhow!("{readonly_only} ({e})"),
+        e => anyhow::Error::from(e).context("preparing the query"),
+    })?;
+    if !stmt.readonly() {
+        anyhow::bail!("{readonly_only}");
+    }
+    if stmt.column_count() == 0 {
+        anyhow::bail!("the query returns no columns: {readonly_only}");
+    }
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let n = columns.len();
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    let mut more = false;
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => {
+                anyhow::bail!("the query ran longer than {}s and was stopped", QUERY_TIMEOUT.as_secs())
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if out.len() == max_rows {
+            more = true;
+            break;
+        }
+        out.push((0..n).map(|i| value_text(row.get_ref(i))).collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(Table { columns, rows: out, more })
+}
+
+fn value_text(v: rusqlite::Result<rusqlite::types::ValueRef<'_>>) -> rusqlite::Result<Option<String>> {
+    use rusqlite::types::ValueRef;
+    Ok(match v? {
+        ValueRef::Null => None,
+        ValueRef::Integer(i) => Some(i.to_string()),
+        ValueRef::Real(r) => Some(r.to_string()),
+        ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Some(format!("<blob, {} bytes>", b.len())),
+    })
+}
+
+/// A path for a `file:` URI: every byte but unreserved ones and `/`
+/// percent-encoded, so `?`, `#` and `%` in folder names stay part of the path.
+fn uri_path(path: &Path) -> String {
+    let mut out = String::new();
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A free-text query as an FTS5 expression: each word a quoted phrase
@@ -329,16 +553,40 @@ impl Db {
     pub fn search(&self, project: &Path, query: &str, limit: i64) -> Result<Vec<Hit>> {
         let Some(expr) = fts_query(query) else { return Ok(vec![]) };
         let mut q = self.conn.prepare(
-            "SELECT t.chat_id, t.seq, t.role, t.who, t.at, t.text, -bm25(turns_fts) AS score
+            "SELECT t.chat_id, t.seq, t.role, t.who, t.at, t.text, -bm25(turns_fts) AS score,
+                    snippet(turns_fts, 0, '«', '»', '…', ?4)
              FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid JOIN chats c ON c.id = t.chat_id
              WHERE turns_fts MATCH ?1 AND c.project = ?2
              ORDER BY score DESC, t.id DESC
              LIMIT ?3",
         )?;
-        let rows = q.query_map(params![expr, project.to_string_lossy(), limit], |r| {
-            Ok(Hit { chat_id: r.get(0)?, seq: r.get(1)?, role: r.get(2)?, who: r.get(3)?, at: r.get(4)?, text: r.get(5)?, score: r.get(6)? })
+        let rows = q.query_map(params![expr, project.to_string_lossy(), limit, SNIPPET_TOKENS], |r| {
+            Ok(Hit { chat_id: r.get(0)?, seq: r.get(1)?, role: r.get(2)?, who: r.get(3)?, at: r.get(4)?, text: r.get(5)?, score: r.get(6)?, snippet: r.get(7)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A chat's turns in `range` (all of them without one), in order, and
+    /// how many turns the chat has, when the chat is one of `project`'s;
+    /// `None` when it isn't (or doesn't exist).
+    pub fn chat_turns(&self, project: &Path, chat: i64, range: Option<TurnRange>) -> Result<Option<(Vec<TurnRow>, i64)>> {
+        let ours: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chats WHERE id = ?1 AND project = ?2)",
+            params![chat, project.to_string_lossy()],
+            |r| r.get(0),
+        )?;
+        if !ours {
+            return Ok(None);
+        }
+        let total: i64 = self.conn.query_row("SELECT COUNT(*) FROM turns WHERE chat_id = ?1", [chat], |r| r.get(0))?;
+        let (from, to) = range.map_or((1, None), |r| (r.from, r.to));
+        let mut q = self.conn.prepare(
+            "SELECT seq, role, who, at, text FROM turns
+             WHERE chat_id = ?1 AND seq >= ?2 AND (?3 IS NULL OR seq <= ?3)
+             ORDER BY seq",
+        )?;
+        let rows = q.query_map(params![chat, from, to], |r| Ok(TurnRow { seq: r.get(0)?, role: r.get(1)?, who: r.get(2)?, at: r.get(3)?, text: r.get(4)? }))?;
+        Ok(Some((rows.collect::<rusqlite::Result<_>>()?, total)))
     }
 
     /// Forgets a chat: its turns and sessions go with it.
@@ -777,5 +1025,193 @@ mod tests {
         let hits = db.search(Path::new("/repo"), "question", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!((hits[0].text.as_str(), hits[0].at.as_str()), ("an old question", "then"));
+    }
+
+    /// A store file with two projects' chats: (file, the /repo chat ids).
+    fn sandbox_store(dir: &Path) -> (PathBuf, i64, i64) {
+        let file = dir.join("scarn.db");
+        let mut db = Db::open_at(&file).unwrap();
+        let a = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        let b = db.chat(Path::new("/repo"), Path::new("/w/chats/b")).unwrap();
+        let other = db.chat(Path::new("/elsewhere"), Path::new("/w/chats/x")).unwrap();
+        db.add_turns(a, &[turn("how is pagination done?"), NewTurn { role: "assistant", who: "claude", text: "Offsets.\nCursors later.", usage: None, session: Some("s1") }]).unwrap();
+        db.add_turns(b, &[turn("the weather")]).unwrap();
+        db.add_turns(other, &[turn("secret pagination elsewhere")]).unwrap();
+        db.add_session(a, "claude", "s1").unwrap();
+        db.add_session(other, "claude", "s9").unwrap();
+        (file, a, b)
+    }
+
+    fn q(file: &Path, sql: &str) -> Result<Table> {
+        readonly_query(file, Path::new("/repo"), sql, 100)
+    }
+
+    #[test]
+    fn chat_turns_are_whole_in_order_and_only_the_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, a, _) = sandbox_store(dir.path());
+        let db = Db::open_at(&file).unwrap();
+        let (turns, total) = db.chat_turns(Path::new("/repo"), a, None).unwrap().unwrap();
+        assert_eq!(turns.iter().map(|t| (t.seq, t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [(1, "user", "how is pagination done?"), (2, "assistant", "Offsets.\nCursors later.")]);
+        assert_eq!(total, 2);
+        assert_eq!(db.chat_turns(Path::new("/elsewhere"), a, None).unwrap(), None, "another project's chat");
+        assert_eq!(db.chat_turns(Path::new("/repo"), 999, None).unwrap(), None);
+    }
+
+    #[test]
+    fn chat_turns_take_a_range_of_turns() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        let texts: Vec<String> = (1..=6).map(|i| format!("turn {i}")).collect();
+        db.add_turns(c, &texts.iter().map(|t| turn(t)).collect::<Vec<_>>()).unwrap();
+        let seqs = |r: &str| {
+            let (turns, total) = db.chat_turns(Path::new("/repo"), c, Some(r.parse().unwrap())).unwrap().unwrap();
+            assert_eq!(total, 6);
+            turns.iter().map(|t| t.seq).collect::<Vec<_>>()
+        };
+        assert_eq!(seqs("2-4"), [2, 3, 4]);
+        assert_eq!(seqs("5"), [5]);
+        assert_eq!(seqs("5-"), [5, 6]);
+        assert_eq!(seqs("4-99"), [4, 5, 6], "past the end: up to the last");
+        assert!(seqs("7-9").is_empty());
+        assert_eq!(db.chat_turns(Path::new("/elsewhere"), c, Some("1".parse().unwrap())).unwrap(), None);
+    }
+
+    #[test]
+    fn turn_ranges_parse_and_print() {
+        let r = |s: &str| s.parse::<TurnRange>();
+        assert_eq!(r("3"), Ok(TurnRange { from: 3, to: Some(3) }));
+        assert_eq!(r("3-8"), Ok(TurnRange { from: 3, to: Some(8) }));
+        assert_eq!(r(" 3 - 8 "), Ok(TurnRange { from: 3, to: Some(8) }));
+        assert_eq!(r("3-"), Ok(TurnRange { from: 3, to: None }));
+        for bad in ["", "0", "-3", "x", "3-x", "1-2-3", "3..8", "-", "0-2"] {
+            assert!(r(bad).is_err(), "{bad}");
+        }
+        assert!(r("8-3").unwrap_err().contains("ends before it starts"));
+        for s in ["3", "3-8", "3-"] {
+            assert_eq!(r(s).unwrap().to_string(), s);
+        }
+    }
+
+    #[test]
+    fn search_hits_carry_a_snippet_of_the_best_part() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        let long = format!("{} the cursor pagination answer {}", "filler ".repeat(200), "more ".repeat(200));
+        db.add_turns(c, &[turn("short cursor note"), turn(&long)]).unwrap();
+        let hits = db.search(Path::new("/repo"), "cursor", 10).unwrap();
+        let short = hits.iter().find(|h| h.seq == 1).unwrap();
+        assert_eq!(short.snippet, "short «cursor» note", "a short turn: all of it");
+        let big = hits.iter().find(|h| h.seq == 2).unwrap();
+        assert_eq!(big.text, long, "the whole turn is still there");
+        assert!(big.snippet.contains("«cursor»") && big.snippet.starts_with('…') && big.snippet.ends_with('…'), "{}", big.snippet);
+        assert!(big.snippet.split_whitespace().count() <= SNIPPET_TOKENS as usize + 2, "{}", big.snippet);
+    }
+
+    #[test]
+    fn a_readonly_query_sees_only_the_projects_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, a, b) = sandbox_store(dir.path());
+        let t = q(&file, "SELECT chat_id, seq, role, text, cost FROM turns ORDER BY id").unwrap();
+        assert_eq!(t.columns, ["chat_id", "seq", "role", "text", "cost"]);
+        assert_eq!(t.rows.len(), 3, "{t:?}");
+        assert_eq!(t.rows[1], [Some(a.to_string()), Some("2".into()), Some("assistant".into()), Some("Offsets.\nCursors later.".into()), None]);
+        assert!(!t.more);
+        assert_eq!(q(&file, "SELECT id FROM chats ORDER BY id").unwrap().rows, [[Some(a.to_string())], [Some(b.to_string())]]);
+        assert_eq!(q(&file, "SELECT session_id FROM agent_sessions").unwrap().rows, [[Some("s1".to_string())]]);
+        let fts = q(&file, "SELECT t.text FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid WHERE turns_fts MATCH 'paginating' ORDER BY bm25(turns_fts)").unwrap();
+        assert_eq!(fts.rows, [[Some("how is pagination done?".to_string())]], "full-text search works, other projects' turns aren't there");
+        let names = q(&file, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'turns_fts_%' ORDER BY name").unwrap();
+        assert_eq!(names.rows.concat(), [Some("agent_sessions".to_string()), Some("chats".into()), Some("turns".into()), Some("turns_fts".into())]);
+        let recursive = q(&file, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3) SELECT x, NULL, 1.5, x'00ff' FROM n").unwrap();
+        assert_eq!(recursive.rows[0], [Some("1".to_string()), None, Some("1.5".into()), Some("<blob, 2 bytes>".into())]);
+        assert_eq!(q(&file, "VALUES (1), (2)").unwrap().rows.len(), 2);
+        let capped = readonly_query(&file, Path::new("/repo"), "SELECT * FROM turns", 2).unwrap();
+        assert_eq!((capped.rows.len(), capped.more), (2, true));
+        let exact = readonly_query(&file, Path::new("/repo"), "SELECT * FROM turns", 3).unwrap();
+        assert_eq!((exact.rows.len(), exact.more), (3, false));
+        assert!(q(&file, "SELECT * FROM chats WHERE 0").unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn a_readonly_query_can_change_nothing_and_reach_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _, _) = sandbox_store(dir.path());
+        let elsewhere = dir.path().join("other.db");
+        let sneaky = dir.path().join("made-by-attach.db");
+        Connection::open(&elsewhere).unwrap().execute_batch("CREATE TABLE s (x); INSERT INTO s VALUES ('other file')").unwrap();
+        let writes = [
+            "DELETE FROM turns".to_string(),
+            "UPDATE turns SET text = 'x'".into(),
+            "INSERT INTO chats (id, dir, started_at) VALUES (99, 'd', 'a')".into(),
+            "DROP TABLE turns".into(),
+            "CREATE TABLE t (x)".into(),
+            "CREATE TEMP TABLE t (x)".into(),
+            "CREATE TEMP VIEW v AS SELECT 1".into(),
+            "ALTER TABLE turns ADD COLUMN y".into(),
+            "INSERT INTO turns_fts (turns_fts) VALUES ('delete-all')".into(),
+            "PRAGMA query_only = OFF".into(),
+            "PRAGMA journal_mode".into(),
+            "PRAGMA data_version = 1".into(),
+            "PRAGMA main.data_version = 1".into(),
+            "VACUUM".into(),
+            format!("VACUUM INTO '{}'", dir.path().join("copy.db").display()),
+            format!("ATTACH DATABASE '{}' AS o", elsewhere.display()),
+            format!("ATTACH DATABASE '{}' AS o", sneaky.display()),
+            format!("ATTACH DATABASE '{}' AS store", file.display()),
+            "DETACH DATABASE main".into(),
+            "BEGIN".into(),
+            "SAVEPOINT x".into(),
+            "ANALYZE".into(),
+            "REINDEX".into(),
+            "WITH x AS (SELECT 1) DELETE FROM turns".into(),
+            "SELECT 1; DELETE FROM turns".into(),
+            "SELECT 1; SELECT 2".into(),
+            "SELECT load_extension('x')".into(),
+            "SELECT * FROM store.turns".into(),
+            "SELECT * FROM o.s".into(),
+            "".into(),
+            "   -- only a comment".into(),
+            "not sql at all".into(),
+        ];
+        for sql in &writes {
+            assert!(q(&file, sql).is_err(), "{sql} ran");
+        }
+        assert!(!sneaky.exists() && !dir.path().join("copy.db").exists(), "no file was made");
+        let before = std::fs::read(&file).unwrap();
+        // The store is as it was: every turn there, of both projects.
+        let db = Db::open_at(&file).unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM turns"), 4);
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM chats"), 3);
+        drop(db);
+        q(&file, "SELECT * FROM turns").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), before, "a query doesn't touch the file");
+        let msg = q(&file, "DELETE FROM turns").unwrap_err().to_string();
+        assert!(msg.contains("only one read-only query runs"), "{msg}");
+        let msg = q(&file, "SELECT 1; SELECT 2").unwrap_err().to_string();
+        assert!(msg.contains("not several statements"), "{msg}");
+    }
+
+    #[test]
+    fn a_readonly_query_is_stopped_when_it_runs_too_long_and_needs_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, _, _) = sandbox_store(dir.path());
+        let started = std::time::Instant::now();
+        let msg = q(&file, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n").unwrap_err().to_string();
+        assert!(msg.contains("was stopped"), "{msg}");
+        assert!(started.elapsed() < QUERY_TIMEOUT + std::time::Duration::from_secs(5));
+        let missing = dir.path().join("none.db");
+        assert!(q(&missing, "SELECT 1").is_err());
+        assert!(!missing.exists(), "not created");
+    }
+
+    #[test]
+    fn a_store_in_an_odd_folder_opens_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("a ?b#c%20 zażółć");
+        std::fs::create_dir_all(&odd).unwrap();
+        let (file, _, _) = sandbox_store(&odd);
+        assert_eq!(q(&file, "SELECT COUNT(*) FROM turns").unwrap().rows, [[Some("3".to_string())]]);
+        assert!(uri_path(Path::new("/a b/?#%")).ends_with("/a%20b/%3F%23%25"));
     }
 }

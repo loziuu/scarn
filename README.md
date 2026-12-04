@@ -22,6 +22,7 @@ scarn list | scarn drop <slug>     # list shows each work's cost and tokens
 scarn rename <slug> <new name>     # then: scarn resume <new-slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
 scarn mem "cursor pagination"      # this project's earlier chat turns, best match first
+scarn mem --chats | --chat <id> [--turns A-B] | --sql "<select>"   # list, read one, query read-only
 scarn tools [name]                 # the tools agents are told about (see Tools)
 scarn tools run <name> [args…]     # run a tool from .scarn/tools/
 scarn config [--prompt triage.md | --step review | --workflow bug]
@@ -371,10 +372,28 @@ knowledge base is enabled, `scarn mem` once the project has a stored chat.
 `scarn mem "<query>"` searches every stored turn of the project's chats (yours, the
 agents' answers and compaction summaries) through a full-text index (SQLite FTS5) in
 `~/.scarn/scarn.db`. Any of the words may match; words are stemmed and diacritics
-ignored. It prints the best `-n` turns (5) ranked by BM25, each whole under a header
-with its score, time, chat, turn number and who said it (`-n` must be at least 1).
+ignored. It prints the best `-n` turns (5) ranked by BM25, each under a header with its
+score, time, chat, turn number and who said it, then a one-line snippet of the
+best-matching part (up to 48 tokens, matches in `«»`). `-n` must be at least 1.
+`--full` prints each turn whole instead of a snippet.
 Other projects' chats are never searched. To search for words that start with a dash,
 put `--` before them: `scarn mem -- --nocapture`.
+
+Three flags read the same chats another way, one at a time:
+
+- `scarn mem --chats` lists every chat of the project, the latest first: its id, the
+  last turn's time, how many turns it has and its first message.
+- `scarn mem --chat <id>` prints one chat's turns, whole, in order. `--turns <range>`
+  prints only some of them: `N`, `A-B` or `A-` (to the end), e.g. `--turns 4-8` to read
+  around a search hit in turn 6. It ends with which turns of how many it showed.
+- `scarn mem --sql "<select>"` runs one read-only SQLite query (`SELECT`, `WITH …
+  SELECT` or `VALUES`) and prints each row as `column: value` lines, at most 200 rows.
+  It runs against an in-memory copy of this project's `chats`, `turns` and
+  `agent_sessions` (plus `turns_fts`, the full-text index), never against
+  `scarn.db` itself. The copy is made through a read-only attachment that is detached
+  before the query is prepared, and the query also runs with `query_only` on, no
+  attachments allowed, an authorizer that only allows reads, one statement only, and a
+  10-second limit. `scarn tools mem` prints the tables.
 
 Your own tools are markdown files, one per tool, looked up in `<repo>/.scarn/tools/`
 first, then `~/.config/scarn/tools/` (`$XDG_CONFIG_HOME/scarn/tools/`). The file name

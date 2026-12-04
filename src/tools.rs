@@ -110,13 +110,28 @@ pub fn available(layers: &Layers, cfg: &Config, readonly: bool) -> Found {
     if layers.repo.as_deref().and_then(Path::parent).is_some_and(has_chats) {
         tools.push(Tool {
             name: "mem".into(),
-            description: "earlier chats in this project: past questions, answers and decisions, found by their words.".into(),
-            usage: "scarn mem \"<query>\"".into(),
-            details: "Full-text search over every stored turn of this project's chats (the user's messages, the agents' answers \
-                      and compaction summaries; this chat included). Any of the words may match; words are stemmed and \
-                      diacritics ignored. Prints the best hits first, each turn whole under a header with its score, time, \
-                      chat, turn number and who said it. `-n <k>` sets how many (5)."
+            description: "earlier chats in this project: past questions, answers and decisions, found by their words; \
+                          `--chats` lists them, `--chat <id> [--turns A-B]` prints one, `--sql \"<select>\"` queries them."
                 .into(),
+            usage: "scarn mem \"<query>\"".into(),
+            details: format!(
+                "Every stored turn of this project's chats: the user's messages, the agents' answers and compaction \
+                 summaries, this chat included. Other projects' chats are never shown.\n\
+                 \n\
+                 - `scarn mem \"<query>\"`: full-text search. Any of the words may match; words are stemmed and diacritics \
+                 ignored. Prints the best hits first, each under a header with its score, time, chat, turn number and \
+                 who said it, then a one-line snippet of the best-matching part, matches in «». `-n <k>` sets how many \
+                 (5); `--full` prints each turn whole instead.\n\
+                 - `scarn mem --chats`: every chat, the latest first: its id, last turn's time, turn count and first message.\n\
+                 - `scarn mem --chat <id>`: one chat's turns, whole, in order. `--turns <range>` prints only some: `N`, \
+                 `A-B` or `A-` (to the end), e.g. a few turns around a search hit.\n\
+                 - `scarn mem --sql \"<select>\"`: one read-only SQL query (SQLite: SELECT, WITH … SELECT or VALUES) over \
+                 a copy of this project's chats; anything that writes is refused. Each row prints as `column: value` \
+                 lines, at most 200 rows, and a query is stopped after 10 seconds. `turns_fts` is a full-text index of \
+                 `turns.text` (`WHERE turns_fts MATCH '...'`, `bm25(turns_fts)`, `turns_fts.rowid = turns.id`). \
+                 The tables:\n\n{}",
+                crate::db::SANDBOX_SCHEMA
+            ),
             readonly: true,
             source: ToolSource::Builtin,
             run: None,
