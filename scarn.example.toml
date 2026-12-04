@@ -35,7 +35,7 @@ command = "claude"
 # itself. Drop `--disallowedTools` and add "kb-mcp" to `capabilities` to let
 # Claude search further on its own.
 args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--disallowedTools", "mcp__raggamuffin"]
-readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*)", "--disallowedTools", "mcp__raggamuffin"]
+readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*),Bash(scarn mem:*)", "--disallowedTools", "mcp__raggamuffin"]
 output = "claude-stream-json"
 usage = "claude-stream"
 resume = ["--resume", "{session_id}"]

@@ -1,5 +1,5 @@
 //! The tools scarn tells every agent about (`docs/tools.md` TL1–TL9): the
-//! built-in ones (`scarn kb`) and the user's tool files in
+//! built-in ones (`scarn kb`, `scarn mem`) and the user's tool files in
 //! `<repo>/.scarn/tools/` and `~/.config/scarn/tools/`. One list feeds
 //! `scarn tools`, the prompt block (`prompts/tools.md`) and the resumed
 //! chat's reminder, so an agent is never told about a tool that can't work.
@@ -22,7 +22,7 @@ pub const READONLY_ENV: &str = "SCARN_READONLY";
 
 /// Built-in names, reserved for tool files. `run` is reserved too: it's
 /// the `scarn tools run` subcommand.
-const BUILTIN: &[&str] = &["kb"];
+const BUILTIN: &[&str] = &["kb", "mem"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolSource {
@@ -107,12 +107,37 @@ pub fn available(layers: &Layers, cfg: &Config, readonly: bool) -> Found {
             run: None,
         });
     }
+    if layers.repo.as_deref().and_then(Path::parent).is_some_and(has_chats) {
+        tools.push(Tool {
+            name: "mem".into(),
+            description: "earlier chats in this project: past questions, answers and decisions, found by their words.".into(),
+            usage: "scarn mem \"<query>\"".into(),
+            details: "Full-text search over every stored turn of this project's chats (the user's messages, the agents' answers \
+                      and compaction summaries; this chat included). Any of the words may match; words are stemmed and \
+                      diacritics ignored. Prints the best hits first, each turn whole under a header with its score, time, \
+                      chat, turn number and who said it. `-n <k>` sets how many (5)."
+                .into(),
+            readonly: true,
+            source: ToolSource::Builtin,
+            run: None,
+        });
+    }
     let (mine, problems) = load(layers);
     tools.extend(mine);
     if readonly {
         tools.retain(|t| t.readonly);
     }
     Found { tools, warnings: problems.iter().map(|p| p.to_string()).collect() }
+}
+
+/// Whether the memory store has turns of the project at `root`; a store
+/// that can't be opened has none.
+fn has_chats(root: &Path) -> bool {
+    has_chats_in(&crate::db::path(), root)
+}
+
+fn has_chats_in(store: &Path, root: &Path) -> bool {
+    crate::db::Db::open_at(store).and_then(|db| db.has_turns(root)).unwrap_or(false)
 }
 
 /// The `tools/` directories, repo first, and whether each is the repo's.
@@ -461,6 +486,7 @@ mod tests {
             ("_x.md", "---\ndescription: x\nrun: y\n---\n", "isn't a tool name"),
             ("kb.md", "---\ndescription: x\nrun: y\n---\n", "`kb` is reserved"),
             ("run.md", "---\ndescription: x\nrun: y\n---\n", "`run` is reserved"),
+            ("mem.md", "---\ndescription: x\nrun: y\n---\n", "`mem` is reserved"),
         ];
         let d = Dirs::new();
         d.repo_tool("db.md", DB);
@@ -527,11 +553,44 @@ mod tests {
     fn read_only_claude_may_run_scarn_tools_and_kb() {
         let ro = Config::builtin().agents["claude"].readonly_args.clone().unwrap();
         let allowed = &ro[ro.iter().position(|a| a == "--allowedTools").unwrap() + 1];
-        assert!(allowed.split(',').any(|a| a == "Bash(scarn tools:*)") && allowed.split(',').any(|a| a == "Bash(scarn kb:*)"), "{allowed}");
+        assert!(allowed.split(',').any(|a| a == "Bash(scarn tools:*)") && allowed.split(',').any(|a| a == "Bash(scarn kb:*)") && allowed.split(',').any(|a| a == "Bash(scarn mem:*)"), "{allowed}");
         assert!(ro.windows(2).any(|w| w == ["--disallowedTools", "mcp__raggamuffin"]), "{ro:?}");
         let example = include_str!("../scarn.example.toml");
         let line = example.lines().find(|l| l.starts_with("readonly_args = [\"-p\"")).unwrap();
         assert!(line.contains(&format!("\"{allowed}\"")), "{line}");
+    }
+
+    #[test]
+    fn mem_is_listed_once_the_project_has_stored_chats() {
+        let d = Dirs::new();
+        assert!(available(&d.layers(), &no_kb(), false).tools.is_empty(), "no chats yet");
+        let mut db = crate::db::Db::open().unwrap();
+        let c = db.chat(d.repo.path(), &d.repo.path().join("chat")).unwrap();
+        assert!(available(&d.layers(), &no_kb(), false).tools.is_empty(), "a chat with no turns");
+        db.add_turns(c, &[crate::db::NewTurn { role: "user", who: "you", text: "hi", usage: None, session: None }]).unwrap();
+        let f = available(&d.layers(), &with_kb(), true);
+        assert_eq!(names(&f), ["kb", "mem"], "built in, readonly");
+        assert_eq!((f.tools[1].usage.as_str(), &f.tools[1].source), ("scarn mem \"<query>\"", &ToolSource::Builtin));
+        assert_eq!(reminder(&f.tools), "scarn tools you can run: scarn kb, scarn mem. Details: scarn tools <name>.");
+        assert!(prompt_block(&f.tools).unwrap().contains("- `scarn mem \"<query>\"`: earlier chats in this project"));
+        assert_eq!(run(&f.tools, "mem", &[], d.repo.path(), false).unwrap_err().to_string(), "mem is built in: run scarn mem \"<query>\"");
+        let other = Dirs::new();
+        assert!(available(&other.layers(), &no_kb(), false).tools.is_empty(), "another project's chats don't count");
+    }
+
+    #[test]
+    fn without_mem_the_other_tools_stay_and_nothing_warns() {
+        let d = Dirs::new();
+        d.repo_tool("db.md", DB);
+        let no_repo = Layers { repo: None, global: Some(d.user.path().to_path_buf()) };
+        let f = available(&no_repo, &with_kb(), false);
+        assert_eq!((names(&f), f.warnings.len()), (vec!["kb"], 0), "no repo: no mem");
+        // A store that can't be opened (a folder where the file should be) has no chats.
+        let store = d.user.path().join("scarn.db");
+        std::fs::create_dir_all(&store).unwrap();
+        assert!(!has_chats_in(&store, d.repo.path()));
+        let f = available(&d.layers(), &with_kb(), false);
+        assert_eq!((names(&f), f.warnings.len()), (vec!["kb", "db"], 0));
     }
 
     #[test]

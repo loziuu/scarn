@@ -21,6 +21,7 @@ scarn resume [slug]                # continue after a pause or a crash
 scarn list | scarn drop <slug>     # list shows each work's cost and tokens
 scarn rename <slug> <new name>     # then: scarn resume <new-slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
+scarn mem "cursor pagination"      # this project's earlier chat turns, best match first
 scarn tools [name]                 # the tools agents are told about (see Tools)
 scarn tools run <name> [args…]     # run a tool from .scarn/tools/
 scarn config [--prompt triage.md | --step review | --workflow bug]
@@ -365,11 +366,19 @@ the chat's first prompt get a "Tools scarn provides" list, one line per tool. A
 resumed chat turn gets one line naming them, in case the agent compacted its own
 conversation. `scarn tools` prints the same list, and `scarn tools <name>` one tool's
 details. Only tools that work now are listed: `scarn kb` is there when at least one
-knowledge base is enabled.
+knowledge base is enabled, `scarn mem` once the project has a stored chat.
+
+`scarn mem "<query>"` searches every stored turn of the project's chats (yours, the
+agents' answers and compaction summaries) through a full-text index (SQLite FTS5) in
+`~/.scarn/scarn.db`. Any of the words may match; words are stemmed and diacritics
+ignored. It prints the best `-n` turns (5) ranked by BM25, each whole under a header
+with its score, time, chat, turn number and who said it (`-n` must be at least 1).
+Other projects' chats are never searched. To search for words that start with a dash,
+put `--` before them: `scarn mem -- --nocapture`.
 
 Your own tools are markdown files, one per tool, looked up in `<repo>/.scarn/tools/`
 first, then `~/.config/scarn/tools/` (`$XDG_CONFIG_HOME/scarn/tools/`). The file name
-is the tool's name (lowercase letters, digits, `-` and `_`; not `kb` or `run`). A repo
+is the tool's name (lowercase letters, digits, `-` and `_`; not `kb`, `mem` or `run`). A repo
 tool wins over one of yours with the same name. Only `*.md` files directly in the
 folder count, so scripts can live next to them.
 
@@ -399,8 +408,8 @@ its exit code.
 discussion agent) get `SCARN_READONLY=1`. Their prompts list only `readonly: true`
 tools, `scarn tools` lists only those, and `scarn tools run` refuses the others
 (exit code 2). This guards against mistakes; it isn't a sandbox. The Claude preset's
-`readonly_args` allow `Bash(scarn tools:*)` and `Bash(scarn kb:*)`; a config written
-by `scarn init` before that needs them added by hand.
+`readonly_args` allow `Bash(scarn tools:*)`, `Bash(scarn kb:*)` and `Bash(scarn mem:*)`;
+a config written by `scarn init` before that needs them added by hand.
 
 ## Configuration
 

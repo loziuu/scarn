@@ -1,7 +1,8 @@
 //! scarn's SQLite store, `~/.scarn/scarn.db`: one file for every project.
 //! For now it keeps the chats: each conversation, its turns (compacted ones
 //! included, so the whole conversation survives a `/compact`), and which
-//! agent sessions it started. The chat folders stay as they are (prompts,
+//! agent sessions it started, with a full-text index over the turns that
+//! `scarn mem` searches. The chat folders stay as they are (prompts,
 //! outputs, agent memory); the database is the conversation's record.
 
 use std::path::{Path, PathBuf};
@@ -49,6 +50,26 @@ const MIGRATIONS: &[&str] = &[
     // 2: which agent session answered a turn (assistant and summary turns), so
     // a resumed chat can resume the agents' own sessions too.
     "ALTER TABLE turns ADD COLUMN session_id TEXT;",
+    // 3: full-text index over the turns' text (`scarn mem`). External
+    // content: the text stays in `turns` only; triggers keep the index in
+    // step, deletes cascading from `chats` included. Porter stemming, and
+    // diacritics folded, so `gesla` finds `gęślą` (`ł` has no
+    // diacritic to fold: it stays `ł`).
+    "CREATE VIRTUAL TABLE turns_fts USING fts5(
+        text, content = 'turns', content_rowid = 'id',
+        tokenize = 'porter unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER turns_fts_insert AFTER INSERT ON turns BEGIN
+        INSERT INTO turns_fts (rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER turns_fts_delete AFTER DELETE ON turns BEGIN
+        INSERT INTO turns_fts (turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER turns_fts_update AFTER UPDATE OF text ON turns BEGIN
+        INSERT INTO turns_fts (turns_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO turns_fts (rowid, text) VALUES (new.id, new.text);
+    END;
+    INSERT INTO turns_fts (turns_fts) VALUES ('rebuild');",
 ];
 
 pub fn path() -> PathBuf {
@@ -89,6 +110,30 @@ pub struct StoredTurn {
     pub who: String,
     pub text: String,
     pub session_id: Option<String>,
+}
+
+/// A turn `Db::search` found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub chat_id: i64,
+    pub seq: i64,
+    pub role: String,
+    pub who: String,
+    /// RFC 3339.
+    pub at: String,
+    /// The whole turn.
+    pub text: String,
+    /// BM25, higher is better.
+    pub score: f64,
+}
+
+/// A free-text query as an FTS5 expression: each word a quoted phrase
+/// (so `"`, `*`, `-`, `NEAR` and the like are just text), any of them may
+/// match; BM25 ranks turns with more and rarer matches first. `None`
+/// when there's no word to look for.
+pub fn fts_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
 }
 
 fn now() -> String {
@@ -270,6 +315,32 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether a project has at least one stored turn.
+    pub fn has_turns(&self, project: &Path) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chats c JOIN turns t ON t.chat_id = c.id WHERE c.project = ?1)",
+            [project.to_string_lossy()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A project's turns matching `query` (any of its words, see
+    /// `fts_query`), best first, at most `limit`.
+    pub fn search(&self, project: &Path, query: &str, limit: i64) -> Result<Vec<Hit>> {
+        let Some(expr) = fts_query(query) else { return Ok(vec![]) };
+        let mut q = self.conn.prepare(
+            "SELECT t.chat_id, t.seq, t.role, t.who, t.at, t.text, -bm25(turns_fts) AS score
+             FROM turns_fts JOIN turns t ON t.id = turns_fts.rowid JOIN chats c ON c.id = t.chat_id
+             WHERE turns_fts MATCH ?1 AND c.project = ?2
+             ORDER BY score DESC, t.id DESC
+             LIMIT ?3",
+        )?;
+        let rows = q.query_map(params![expr, project.to_string_lossy(), limit], |r| {
+            Ok(Hit { chat_id: r.get(0)?, seq: r.get(1)?, role: r.get(2)?, who: r.get(3)?, at: r.get(4)?, text: r.get(5)?, score: r.get(6)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Forgets a chat: its turns and sessions go with it.
     pub fn delete_chat(&self, chat: i64) -> Result<()> {
         self.conn.execute("DELETE FROM chats WHERE id = ?1", [chat])?;
@@ -448,7 +519,7 @@ mod tests {
         conn.execute("INSERT INTO turns (chat_id, seq, role, who, text, at) VALUES (1, 1, 'assistant', 'claude', 'hello', 'then')", []).unwrap();
         drop(conn);
         let db = Db::open_at(&file).unwrap();
-        assert_eq!(count(&db, "PRAGMA user_version"), 2);
+        assert_eq!(count(&db, "PRAGMA user_version"), MIGRATIONS.len() as i64);
         assert_eq!(db.turns(1).unwrap(), vec![StoredTurn { role: "assistant".into(), who: "claude".into(), text: "hello".into(), session_id: None }]);
         assert_eq!(db.chat_dirs(), vec!["/w/chats/1"]);
     }
@@ -475,7 +546,8 @@ mod tests {
             }
             for db in opened.iter().map(|r| r.as_ref().unwrap()) {
                 assert_eq!(count(db, "PRAGMA user_version"), MIGRATIONS.len() as i64);
-                assert_eq!(count(db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'"), 3, "round {round}: the schema once");
+                assert_eq!(count(db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'turns_fts%'"), 3, "round {round}: the schema once");
+                assert_eq!(count(db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'turns_fts'"), 1, "round {round}: the index once");
             }
         }
     }
@@ -516,5 +588,194 @@ mod tests {
             assert_eq!(turns.len(), 600, "every turn of chat {i} stored");
             assert_eq!(turns[599].2, "turn 299");
         }
+    }
+
+    #[test]
+    fn search_finds_whole_turns_of_the_project_best_first() {
+        let mut db = Db::memory();
+        let a = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        let b = db.chat(Path::new("/repo"), Path::new("/w/chats/b")).unwrap();
+        let other = db.chat(Path::new("/elsewhere"), Path::new("/w2/chats/x")).unwrap();
+        db.add_turns(a, &[turn("how is pagination done?"), NewTurn { role: "assistant", who: "claude", text: "Pagination uses offset and limit.\nCursors would be better.", usage: None, session: None }])
+            .unwrap();
+        db.add_turns(b, &[turn("the weather is nice"), turn("paginating cursors again")]).unwrap();
+        db.add_turns(other, &[turn("pagination cursors elsewhere")]).unwrap();
+
+        let hits = db.search(Path::new("/repo"), "pagination cursors", 10).unwrap();
+        let found: Vec<(i64, i64)> = hits.iter().map(|h| (h.chat_id, h.seq)).collect();
+        assert_eq!(found.len(), 3, "any word matches, stemmed (paginating), never another project: {hits:#?}");
+        assert!(!found.contains(&(b, 1)));
+        assert_eq!(found[2], (a, 1), "one word only: last");
+        let full = hits.iter().find(|h| (h.chat_id, h.seq) == (a, 2)).unwrap();
+        assert_eq!(full.text, "Pagination uses offset and limit.\nCursors would be better.", "the whole turn");
+        assert_eq!((full.role.as_str(), full.who.as_str()), ("assistant", "claude"));
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score), "best first: {hits:#?}");
+        assert_eq!(db.search(Path::new("/repo"), "pagination cursors", 1).unwrap().len(), 1, "the limit");
+        assert!(db.search(Path::new("/repo"), "   ", 10).unwrap().is_empty());
+        assert!(db.search(Path::new("/repo"), "nothing-like-it", 10).unwrap().is_empty());
+        assert!(db.has_turns(Path::new("/repo")).unwrap());
+        assert!(!db.has_turns(Path::new("/nowhere")).unwrap());
+    }
+
+    #[test]
+    fn search_takes_any_text_and_folds_diacritics() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        db.add_turns(c, &[turn("zażółć gęślą jaźń"), turn("run `cargo test -- --nocapture` NEAR(x)")]).unwrap();
+        for q in ["\"", "*", "-x", "NEAR(", "AND OR NOT", "a\"b", "(", ":"] {
+            assert!(db.search(Path::new("/repo"), q, 10).is_ok(), "{q}");
+        }
+        assert_eq!(db.search(Path::new("/repo"), "gesla", 10).unwrap().len(), 1);
+        assert_eq!(db.search(Path::new("/repo"), "--nocapture", 10).unwrap().len(), 1);
+        assert_eq!(fts_query("a \"b\" c*").unwrap(), "\"a\" OR \"\"\"b\"\"\" OR \"c*\"");
+    }
+
+    #[test]
+    fn the_index_follows_deletes_and_edits() {
+        let mut db = Db::memory();
+        let keep = db.chat(Path::new("/repo"), Path::new("/w/chats/1")).unwrap();
+        let gone = db.chat(Path::new("/repo"), Path::new("/w/chats/2")).unwrap();
+        db.add_turns(keep, &[turn("apples")]).unwrap();
+        db.add_turns(gone, &[turn("apples and pears")]).unwrap();
+        db.delete_chat(gone).unwrap();
+        let hits = db.search(Path::new("/repo"), "apples pears", 10).unwrap();
+        assert_eq!(hits.iter().map(|h| h.chat_id).collect::<Vec<_>>(), [keep]);
+        db.conn.execute("UPDATE turns SET text = 'bananas' WHERE chat_id = ?1", [keep]).unwrap();
+        assert!(db.search(Path::new("/repo"), "apples", 10).unwrap().is_empty());
+        assert_eq!(db.search(Path::new("/repo"), "bananas", 10).unwrap().len(), 1);
+        db.conn.execute("INSERT INTO turns_fts (turns_fts) VALUES ('integrity-check')", []).unwrap();
+    }
+
+    #[test]
+    fn queries_of_only_punctuation_or_fts_syntax_find_nothing() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        db.add_turns(c, &[turn("NOT this -- or *** that \"\" () : NEAR(a b)")]).unwrap();
+        for q in ["--", "***", "\"\"", "()", ":", "-", "^", "\"", "+", ". , ;", "{}", "--  ***"] {
+            let hits = db.search(Path::new("/repo"), q, 10);
+            assert!(hits.as_ref().is_ok_and(|h| h.is_empty()), "{q}: {hits:?}");
+        }
+        for q in ["NOT", "AND", "OR", "NEAR", "near(a"] {
+            assert!(db.search(Path::new("/repo"), q, 10).is_ok(), "{q}: an operator word is just a word");
+        }
+        assert_eq!(db.search(Path::new("/repo"), "NOT", 10).unwrap().len(), 1, "found as text");
+        let clean = db.chat(Path::new("/clean"), Path::new("/w/chats/clean")).unwrap();
+        db.add_turns(clean, &[turn("plain words only")]).unwrap();
+        for q in ["NOT", "AND", "OR", "NEAR", "NOT words", "-- words", "\"\" words"] {
+            let hits = db.search(Path::new("/clean"), q, 10);
+            let want = usize::from(q.contains("words"));
+            assert!(hits.as_ref().is_ok_and(|h| h.len() == want), "{q}: an operator is a word, not an operator: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn search_ignores_case_and_takes_a_star_as_text() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        db.add_turns(c, &[turn("pagination"), turn("cursors and paginglobal")]).unwrap();
+        assert_eq!(db.search(Path::new("/repo"), "PAGINATION", 10).unwrap().len(), 1, "case");
+        assert_eq!(db.search(Path::new("/repo"), "Cursors", 10).unwrap().len(), 1, "case");
+        assert!(db.search(Path::new("/repo"), "curs*", 10).unwrap().is_empty(), "no prefix match on cursors");
+        let pagin = db.search(Path::new("/repo"), "pagin*", 10).unwrap();
+        assert_eq!(pagin.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["pagination"], "same stem only, no prefix match on paginglobal");
+    }
+
+    #[test]
+    fn search_scopes_to_the_exact_project_path() {
+        let mut db = Db::memory();
+        let odd = Path::new("/home/me/my repo/zażółć 日本");
+        for (project, dir) in [("/repo", "a"), ("/repo2", "b"), ("/repo/sub", "c"), ("/rep", "d"), ("/repo/", "e")] {
+            let c = db.chat(Path::new(project), Path::new(&format!("/w/chats/{dir}"))).unwrap();
+            db.add_turns(c, &[turn(&format!("shared word from {project}"))]).unwrap();
+        }
+        let c = db.chat(odd, Path::new("/w/chats/odd")).unwrap();
+        db.add_turns(c, &[turn("shared word, odd path")]).unwrap();
+        let texts = |p: &Path| db.search(p, "shared", 10).unwrap().into_iter().map(|h| h.text).collect::<Vec<_>>();
+        assert_eq!(texts(Path::new("/repo")), ["shared word from /repo"]);
+        assert_eq!(texts(odd), ["shared word, odd path"]);
+        assert!(db.has_turns(odd).unwrap());
+        assert!(texts(Path::new("/re%")).is_empty(), "no LIKE pattern");
+    }
+
+    #[test]
+    fn summaries_are_found_ties_list_the_newer_turn_first_and_long_queries_work() {
+        let mut db = Db::memory();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/a")).unwrap();
+        db.add_turns(c, &[turn("same words here"), turn("same words here")]).unwrap();
+        db.add_turns(c, &[NewTurn { role: "summary", who: "claude", text: "they compacted the talk about kiwis", usage: None, session: None }]).unwrap();
+        let hits = db.search(Path::new("/repo"), "kiwis", 10).unwrap();
+        assert_eq!(hits.iter().map(|h| (h.seq, h.role.as_str())).collect::<Vec<_>>(), [(3, "summary")]);
+        let tie = db.search(Path::new("/repo"), "same words", 10).unwrap();
+        assert_eq!(tie.iter().map(|h| h.seq).collect::<Vec<_>>(), [2, 1], "{tie:#?}");
+        assert_eq!(tie[0].score, tie[1].score);
+        let long = ["same", "words", "kiwis", "x"].iter().cycle().take(500).copied().collect::<Vec<_>>().join(" ");
+        assert_eq!(db.search(Path::new("/repo"), &long, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_index_holds_through_raw_inserts_summaries_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scarn.db");
+        let db = Db::open_at(&file).unwrap();
+        let c = db.chat(Path::new("/repo"), Path::new("/w/chats/1")).unwrap();
+        drop(db);
+        // An older scarn writes without knowing the index: the triggers in the file keep it current.
+        let conn = Connection::open(&file).unwrap();
+        conn.execute("INSERT INTO turns (chat_id, seq, role, who, text, at) VALUES (?1, 1, 'user', 'you', 'written by an older scarn', 'then')", [c]).unwrap();
+        drop(conn);
+        let mut db = Db::open_at(&file).unwrap();
+        assert_eq!(db.search(Path::new("/repo"), "older", 10).unwrap().len(), 1);
+        let check = |db: &Db| db.conn.execute("INSERT INTO turns_fts (turns_fts) VALUES ('integrity-check')", []).unwrap();
+        db.add_turns(c, &[turn("one"), turn("two")]).unwrap();
+        check(&db);
+        db.add_turns(c, &[NewTurn { role: "summary", who: "claude", text: "a summary", usage: None, session: None }]).unwrap();
+        check(&db);
+        let gone = db.chat(Path::new("/repo"), Path::new("/w/chats/2")).unwrap();
+        db.add_turns(gone, &[turn("one more")]).unwrap();
+        db.delete_chat(gone).unwrap();
+        check(&db);
+        assert_eq!(db.search(Path::new("/repo"), "one", 10).unwrap().iter().map(|h| h.chat_id).collect::<Vec<_>>(), [c]);
+    }
+
+    #[test]
+    fn a_search_runs_while_another_handle_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scarn.db");
+        let mut writer = Db::open_at(&file).unwrap();
+        let reader = Db::open_at(&file).unwrap();
+        let c = writer.chat(Path::new("/repo"), Path::new("/w/chats/1")).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (wrote, searched) = std::thread::scope(|s| {
+            let barrier = &barrier;
+            let w = s.spawn(move || {
+                barrier.wait();
+                (0..300).try_for_each(|n| writer.add_turns(c, &[turn(&format!("needle {n}"))]))
+            });
+            let r = s.spawn(move || {
+                barrier.wait();
+                (0..300).map(|_| reader.search(Path::new("/repo"), "needle", 5).map(|h| h.len())).collect::<Result<Vec<_>>>()
+            });
+            (w.join().unwrap(), r.join().unwrap())
+        });
+        assert!(wrote.is_ok(), "{:#}", wrote.unwrap_err());
+        assert!(searched.is_ok(), "{:#}", searched.unwrap_err());
+        assert_eq!(Db::open_at(&file).unwrap().search(Path::new("/repo"), "needle", 500).unwrap().len(), 300);
+    }
+
+    #[test]
+    fn migration_3_indexes_the_turns_already_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("scarn.db");
+        let conn = Connection::open(&file).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute("INSERT INTO chats (project, dir, started_at) VALUES ('/repo', '/w/chats/1', 'then')", []).unwrap();
+        conn.execute("INSERT INTO turns (chat_id, seq, role, who, text, at) VALUES (1, 1, 'user', 'you', 'an old question', 'then')", []).unwrap();
+        drop(conn);
+        let db = Db::open_at(&file).unwrap();
+        let hits = db.search(Path::new("/repo"), "question", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].text.as_str(), hits[0].at.as_str()), ("an old question", "then"));
     }
 }

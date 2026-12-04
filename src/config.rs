@@ -462,7 +462,7 @@ fn presets() -> BTreeMap<String, AgentConfig> {
                 "--disallowedTools", "mcp__raggamuffin",
             ]),
             readonly_args: Some(s(&[
-                "-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*)",
+                "-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*),Bash(scarn mem:*)",
                 "--disallowedTools", "mcp__raggamuffin",
             ])),
             prompt_via: PromptVia::Stdin,
