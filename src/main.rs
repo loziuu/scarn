@@ -12,6 +12,7 @@ mod report;
 mod results;
 mod state;
 mod thread;
+mod tools;
 mod ui;
 mod workflow;
 
@@ -97,6 +98,14 @@ enum Cmd {
         #[arg(short = 'k', long)]
         top_k: Option<usize>,
     },
+    /// List the tools scarn tells agents about, show one, or run one.
+    #[command(args_conflicts_with_subcommands = true)]
+    Tools {
+        #[command(subcommand)]
+        run: Option<ToolsCmd>,
+        /// Show this tool's details.
+        name: Option<String>,
+    },
     /// Write the default configuration to ~/.config/scarn/config.toml.
     Init,
     /// Check git, config, agents and the knowledge base.
@@ -115,8 +124,24 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ToolsCmd {
+    /// Run a tool from .scarn/tools/ or ~/.config/scarn/tools/; the arguments go to it unchanged.
+    Run {
+        /// The tool's name, then its arguments. One list, so scarn's own
+        /// flags (`-C`) after the name are the tool's too.
+        #[arg(required = true, value_name = "NAME [ARGS]", trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+}
+
 fn main() {
     if let Err(e) = real_main() {
+        // A writing tool in a read-only run (docs/tools.md TL8).
+        if let Some(r) = e.downcast_ref::<tools::Refused>() {
+            eprintln!("{r}");
+            std::process::exit(2);
+        }
         eprintln!("{RED}error:{RESET} {e:#}");
         std::process::exit(1);
     }
@@ -137,6 +162,7 @@ fn real_main() -> Result<()> {
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
         Cmd::Rename { slug, name } => rename_work(&cwd, &slug, &name.join(" ")),
         Cmd::Kb { query, top_k } => kb_search(&cwd, &query.join(" "), top_k),
+        Cmd::Tools { run, name } => tools_cmd(&cwd, run, name),
         Cmd::Init => init(),
         Cmd::Doctor => doctor(&cwd),
         Cmd::Config { prompt, step, workflow } => show_config(&cwd, prompt, step, workflow),
@@ -380,6 +406,31 @@ fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result
     Ok(())
 }
 
+/// `scarn tools [name]` and `scarn tools run <name> [args…]`: plain text,
+/// their main reader is an agent. Inside a read-only run (`SCARN_READONLY`)
+/// only readonly tools are listed or run.
+fn tools_cmd(cwd: &Path, sub: Option<ToolsCmd>, name: Option<String>) -> Result<()> {
+    let root = git::root(cwd).ok();
+    let cfg = Config::load(root.as_deref())?;
+    let layers = Layers::new(root.as_deref());
+    let readonly = tools::readonly_env();
+    if let Some(ToolsCmd::Run { argv }) = sub {
+        let (name, args) = argv.split_first().context("name a tool")?;
+        let found = tools::available(&layers, &cfg, false);
+        let code = tools::run(&found.tools, name, args, root.as_deref().unwrap_or(cwd), readonly)?;
+        std::process::exit(code);
+    }
+    let found = tools::available(&layers, &cfg, readonly);
+    for w in &found.warnings {
+        eprintln!("warning: {w}");
+    }
+    match name {
+        Some(n) => print!("{}", tools::render_one(&found.tools, &n)?),
+        None => print!("{}", tools::render_list(&found.tools)),
+    }
+    Ok(())
+}
+
 /// `scarn init`: only the user config, read nothing (a broken repo config
 /// doesn't stop it), never overwrite.
 fn init() -> Result<()> {
@@ -440,6 +491,23 @@ mod tests {
         assert_eq!((text.as_str(), source), ("description: mine\nsteps: [implement]\n", defs::Source::File(mine)));
         assert!(lookup(&layers, Some("nope"), None).unwrap_err().to_string().contains("no step `nope`"));
         assert!(lookup(&layers, None, Some("nope")).is_err());
+    }
+
+    #[test]
+    fn tools_lists_shows_and_runs_with_the_args_unchanged() {
+        let parse = |a: &[&str]| match Cli::try_parse_from(a).unwrap().cmd {
+            Some(Cmd::Tools { run, name }) => (run.map(|ToolsCmd::Run { argv }| (argv[0].clone(), argv[1..].to_vec())), name),
+            _ => panic!("not tools: {a:?}"),
+        };
+        assert_eq!(parse(&["scarn", "tools"]), (None, None));
+        assert_eq!(parse(&["scarn", "tools", "db"]), (None, Some("db".into())));
+        let (run, name) = parse(&["scarn", "tools", "run", "db", "-x", "a b", "--flag"]);
+        assert_eq!((run, name), (Some(("db".into(), vec!["-x".into(), "a b".into(), "--flag".into()])), None));
+        // `-C` after the tool's name is the tool's.
+        let (run, _) = parse(&["scarn", "tools", "run", "db", "-C", "x"]);
+        assert_eq!(run.unwrap().1, ["-C", "x"]);
+        assert_eq!(Cli::try_parse_from(["scarn", "tools", "run", "db", "-C", "x"]).unwrap().dir, None, "not scarn's -C");
+        assert_eq!(parse(&["scarn", "tools", "run", "db"]).0, Some(("db".into(), vec![])));
     }
 
     #[test]

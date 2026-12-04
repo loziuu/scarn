@@ -22,6 +22,7 @@ use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
 use crate::results::*;
 use crate::state::{Held, Pos, ProofLine, RunAgent, Session, State, StepRun, project_dir};
+use crate::tools;
 use crate::thread::{self, Card, CardKind, Closed, How, Message, Round, RoundKind, Settled, Thread, ThreadEvent, Who};
 use crate::ui::{self, Paused};
 use defs::{Contract, Entry, Layers, OnMax, Workflow};
@@ -502,7 +503,9 @@ impl Engine {
         self.cfg.kb.force.unwrap_or(configured)
     }
 
-    fn common_vars(&self, kb: bool, agent: &AgentConfig) -> HashMap<String, String> {
+    /// `readonly`: the run's, so a read-only step is told only about
+    /// readonly tools (docs/tools.md TL8).
+    fn common_vars(&self, kb: bool, agent: &AgentConfig, readonly: bool) -> Result<HashMap<String, String>> {
         let kb = self.kb_on(kb);
         let st = &self.st;
         let mut v = HashMap::new();
@@ -531,7 +534,10 @@ impl Engine {
             notes.push_str("- You also have the team's knowledge-base tools (`search_knowledge`, `find_symbol`, `symbol_relations`): search further where the context below doesn't cover something.\n");
         }
         put("agent_notes", notes);
-        v
+        // Skipped tool files aren't printed here: the engine never prints,
+        // and `scarn tools`/`scarn doctor` show them.
+        put("tools", tools::prompt_block(&tools::available(&self.layers, &self.cfg, readonly).tools)?);
+        Ok(v)
     }
 
     /// A harness step's request: its prompt from `prompts/`.
@@ -589,7 +595,7 @@ impl Engine {
     fn prepare(&self, req: &Req) -> Result<Prepared> {
         let (agent_name, agent) =
             if req.builtin { self.cfg.agent_for(&req.step)? } else { self.cfg.agent_named(req.agent.as_deref()).with_context(|| format!("step `{}`", req.step))? };
-        let mut vars = self.common_vars(req.kb, agent);
+        let mut vars = self.common_vars(req.kb, agent, req.readonly)?;
         vars.insert("mode".into(), req.mode.clone());
         for (k, v) in &req.vars {
             vars.insert(k.to_string(), v.clone());

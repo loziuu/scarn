@@ -259,8 +259,8 @@ pub struct StepFile {
 }
 
 /// The YAML between a leading `---` line and the next `---` line, and
-/// what follows.
-fn split_frontmatter(text: &str) -> Result<(&str, &str)> {
+/// what follows. Tool files (`tools.rs`) use the same format.
+pub(crate) fn split_frontmatter(text: &str) -> Result<(&str, &str)> {
     let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")).ok_or_else(|| anyhow!("no frontmatter: the file must start with a `---` line"))?;
     let mut at = 0;
     for line in rest.split_inclusive('\n') {

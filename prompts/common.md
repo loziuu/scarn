@@ -21,6 +21,7 @@ files, not chat; other agents may have done the earlier steps and will do the la
 - If the request turns out bigger than its route (behaviour nobody decided, a design flaw,
   a "small change" that needs a new endpoint), say why in `escalate` and stop.
 {{agent_notes}}
+{{tools}}
 {{feedback}}
 {{kb}}
 

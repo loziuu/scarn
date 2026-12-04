@@ -16,7 +16,9 @@ use crate::kb::{self, Hit, KnowledgeBases};
 use crate::prompt;
 use crate::report;
 use crate::state::{State, project_dir};
+use crate::tools;
 use crate::ui;
+use crate::workflow::defs::Layers;
 
 /// What the chat asks the main thread to do.
 pub enum Command {
@@ -85,6 +87,8 @@ pub struct ChatSession {
     /// Set when this conversation was brought back with `/chats`: discarding
     /// it deletes what was said before it was resumed too.
     resumed: bool,
+    /// Where tool files are looked up (`<root>/.scarn`, the config dir).
+    layers: Layers,
 }
 
 /// Most characters of conversation replayed to an agent that can't resume.
@@ -186,6 +190,7 @@ impl ChatSession {
         let dir = new_chat_dir(&root)?;
         let db = Db::open().map_err(|e| ui::warn(&format!("Chat history database unavailable, chats are kept only as files: {e:#}"))).ok();
         Ok(ChatSession {
+            layers: Layers::new(Some(&root)),
             root,
             cfg,
             sessions: HashMap::new(),
@@ -775,10 +780,14 @@ impl ChatSession {
                 history.push_str(&p);
             }
         }
+        // A chat during a workflow runs read-only: only readonly tools (TL8).
+        let tools = tools::available(&self.layers, &self.cfg.read(), work.is_some()).tools;
         if resumed {
-            // The agent remembers its own conversation: just what's new.
+            // The agent remembers its own conversation: just what's new, and
+            // a line naming its tools, in case it compacted the first prompt
+            // away (TL7).
             let mut p = String::new();
-            for block in [if work.is_some() { format!("{mode_rules}\n{workflow}") } else { String::new() }, kb_block, history] {
+            for block in [tools::reminder(&tools), if work.is_some() { format!("{mode_rules}\n{workflow}") } else { String::new() }, kb_block, history] {
                 if !block.is_empty() {
                     p.push_str(&block);
                     p.push('\n');
@@ -792,6 +801,7 @@ impl ChatSession {
             ("mode_rules", mode_rules.to_string()),
             ("workflow", workflow),
             ("kb", kb_block),
+            ("tools", tools::prompt_block(&tools)?),
             ("history", history),
             ("message", message.to_string()),
         ]
@@ -1008,6 +1018,7 @@ mod tests {
             failed_db: None,
             old_dir: false,
             resumed: false,
+            layers: Layers::default(),
         }
     }
 
@@ -1039,7 +1050,56 @@ mod tests {
         let mut s = session();
         s.seen.insert("claude".into(), 2);
         let p = s.prompt("and cursors?", None, true).unwrap();
-        assert_eq!(p, "and cursors?");
+        assert_eq!(p, "scarn tools you can run: scarn kb. Details: scarn tools <name>.\nand cursors?");
+    }
+
+    /// `s` with no knowledge base and the tool files in `repo`.
+    fn with_tools(s: &mut ChatSession, repo: &Path) {
+        s.cfg.update(|c| {
+            c.kb.sources.insert("x".into(), crate::config::KbSource { url: Some("http://x".into()), enabled: false, ..Default::default() });
+        });
+        s.layers = Layers { repo: Some(repo.join(".scarn")), global: None };
+    }
+
+    fn tool(repo: &Path, name: &str, text: &str) {
+        let p = repo.join(".scarn/tools").join(format!("{name}.md"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_turn_gets_the_tools_block_a_resumed_one_the_reminder() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut s = session();
+        with_tools(&mut s, repo.path());
+        let none = s.prompt("hi", None, false).unwrap();
+        assert!(!none.contains("Tools scarn provides") && !none.contains("scarn tools"), "{none}");
+        s.seen.insert("claude".into(), 2);
+        assert_eq!(s.prompt("hi", None, true).unwrap(), "hi", "no tools, no reminder");
+
+        tool(repo.path(), "db", "---\ndescription: Query the dev database.\nrun: ./db.sh\nusage: '\"<sql>\"'\nreadonly: true\n---\nThe body.\n");
+        tool(repo.path(), "deploy", "---\ndescription: Deploy to dev.\nrun: ./deploy.sh\n---\n");
+        let fresh = s.prompt("hi", None, false).unwrap();
+        assert!(fresh.contains("## Tools scarn provides"), "{fresh}");
+        assert!(fresh.contains("- `scarn tools run db \"<sql>\"`: Query the dev database.") && fresh.contains("- `scarn tools run deploy`: Deploy to dev."), "{fresh}");
+        assert!(!fresh.contains("scarn tools you can run"), "{fresh}");
+        let resumed = s.prompt("hi", None, true).unwrap();
+        assert_eq!(resumed, "scarn tools you can run: scarn tools run db, scarn tools run deploy. Details: scarn tools <name>.\nhi");
+        assert!(!s.compact_prompt("").unwrap().contains("scarn tools"), "compaction gets no tools");
+    }
+
+    #[test]
+    fn during_a_workflow_the_chat_is_told_only_readonly_tools() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut s = session();
+        with_tools(&mut s, repo.path());
+        tool(repo.path(), "db", "---\ndescription: Query the dev database.\nrun: ./db.sh\nreadonly: true\n---\n");
+        tool(repo.path(), "deploy", "---\ndescription: Deploy to dev.\nrun: ./deploy.sh\n---\n");
+        let w = ActiveWork { slug: "add-cursors".into(), state_md: "/w/state.md".into(), dir: "/w".into() };
+        let fresh = s.prompt("hi", Some(&w), false).unwrap();
+        assert!(fresh.contains("scarn tools run db") && !fresh.contains("deploy"), "{fresh}");
+        let resumed = s.prompt("hi", Some(&w), true).unwrap();
+        assert!(resumed.starts_with("scarn tools you can run: scarn tools run db. Details"), "{resumed}");
     }
 
     #[test]
@@ -1534,7 +1594,7 @@ mod tests {
         assert_eq!(db.chat_dirs().len(), 12, "no new row; the empty chat left none");
         assert!(first_dir.join("chat-2.prompt.md").exists(), "the run number continues in the folder");
         let prompt = std::fs::read_to_string(first_dir.join("chat-2.prompt.md")).unwrap();
-        assert_eq!(prompt, "more on it", "only the new message for a resumed session");
+        assert_eq!(prompt, "scarn tools you can run: scarn kb. Details: scarn tools <name>.\nmore on it", "only the tools line and the new message for a resumed session");
         assert!(std::fs::read_to_string(first_dir.join("chat-1.prompt.md")).unwrap().contains("the first topic"), "the first run's prompt was overwritten");
         assert_eq!(db.turns(first).unwrap()[3].session_id.as_deref(), Some("sess-old"));
     }

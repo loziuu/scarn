@@ -837,6 +837,39 @@ fn a_repo_step_file_is_rendered_inside_common() {
     assert!(p.contains("## How to finish") && p.contains("\"verdict\": \"clean | fix | ask\""));
 }
 
+// ------------------------------------------- tools block (docs/tools.md TL6)
+
+#[test]
+fn every_step_is_told_its_tools_and_read_only_steps_only_readonly_ones() {
+    let h = H::new();
+    h.file("tools/db.md", "---\ndescription: Query the dev database.\nrun: ./db.sh\nusage: '\"<sql>\"'\nreadonly: true\n---\n");
+    h.file("tools/deploy.md", "---\ndescription: Deploy to dev.\nrun: ./deploy.sh\n---\n");
+    h.out("triage", json!({"workflow": "small"}));
+    h.run();
+    let p = h.prompt("implement").0;
+    assert!(p.contains("## Tools scarn provides"), "{p}");
+    assert!(p.contains("- `scarn kb \"<query>\"`: the team's docs"), "{p}");
+    assert!(p.contains("- `scarn tools run db \"<sql>\"`: Query the dev database.") && p.contains("- `scarn tools run deploy`: Deploy to dev."), "{p}");
+    for step in ["review:pass", "triage", "test:area"] {
+        let (p, ro) = (h.prompt(step).0, h.script.readonly.lock().unwrap()[step]);
+        assert!(p.contains("## Tools scarn provides") && p.contains("scarn tools run db"), "{step}: {p}");
+        assert_eq!(p.contains("scarn tools run deploy"), !ro, "{step}: read-only {ro}");
+    }
+    assert!(h.script.readonly.lock().unwrap()["review:pass"], "review runs read-only");
+}
+
+#[test]
+fn without_tools_a_step_gets_no_tools_heading() {
+    let h = H::new();
+    let mut cfg = h.cfg();
+    cfg.kb.sources.insert("x".into(), crate::config::KbSource { url: Some("http://x".into()), enabled: false, ..Default::default() });
+    h.out("triage", json!({"workflow": "small"}));
+    h.engine_with(cfg, h.state()).run().unwrap();
+    for step in ["triage", "implement", "review:pass"] {
+        assert!(!h.prompt(step).0.contains("Tools scarn provides"), "{step}");
+    }
+}
+
 #[test]
 fn escalation_offers_the_other_workflows() {
     let h = H::new();
@@ -1259,14 +1292,14 @@ fn chat_kb_switch_beats_the_step_settings() {
     st.context.push(crate::kb::Hit { label: "Cursor design".into(), text: "cursors are opaque".into(), ..Default::default() });
 
     let e = h.engine(st.clone());
-    assert!(e.common_vars(true, &agent)["kb"].contains("cursors are opaque"), "no switch: the step's setting holds");
-    assert!(e.common_vars(false, &agent)["kb"].is_empty());
+    assert!(e.common_vars(true, &agent, false).unwrap()["kb"].contains("cursors are opaque"), "no switch: the step's setting holds");
+    assert!(e.common_vars(false, &agent, false).unwrap()["kb"].is_empty());
 
     let mut cfg = h.cfg();
     cfg.kb.force = Some(false);
-    assert!(h.engine_with(cfg.clone(), st.clone()).common_vars(true, &agent)["kb"].is_empty(), "/kb off: no step gets it");
+    assert!(h.engine_with(cfg.clone(), st.clone()).common_vars(true, &agent, false).unwrap()["kb"].is_empty(), "/kb off: no step gets it");
     cfg.kb.force = Some(true);
-    assert!(h.engine_with(cfg, st).common_vars(false, &agent)["kb"].contains("cursors are opaque"), "/kb on: every step gets it");
+    assert!(h.engine_with(cfg, st).common_vars(false, &agent, false).unwrap()["kb"].contains("cursors are opaque"), "/kb on: every step gets it");
 }
 
 #[test]

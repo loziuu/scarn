@@ -7,6 +7,7 @@ can plug different agents into a development workflow. The user picked you for t
 {{mode_rules}}
 {{workflow}}
 {{kb}}
+{{tools}}
 {{history}}
 ## The user's message
 

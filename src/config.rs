@@ -450,7 +450,8 @@ fn presets() -> BTreeMap<String, AgentConfig> {
     let mut m = BTreeMap::new();
     // Claude Code, headless. Edits are accepted and every tool listed is
     // allowed without a prompt: tests need Bash. Tighten `--allowedTools`
-    // in your config if that's too broad.
+    // in your config if that's too broad. raggamuffin's MCP tools are
+    // disallowed: scarn does the knowledge-base retrieval itself.
     m.insert(
         "claude".into(),
         AgentConfig {
@@ -458,8 +459,12 @@ fn presets() -> BTreeMap<String, AgentConfig> {
             args: s(&[
                 "-p", "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep",
+                "--disallowedTools", "mcp__raggamuffin",
             ]),
-            readonly_args: Some(s(&["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*)"])),
+            readonly_args: Some(s(&[
+                "-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*)",
+                "--disallowedTools", "mcp__raggamuffin",
+            ])),
             prompt_via: PromptVia::Stdin,
             output: OutputFormat::ClaudeStreamJson,
             usage: Some(UsageSource::ClaudeStream),

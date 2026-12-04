@@ -19,9 +19,8 @@ tsconfig files), so none of them applies here.
 can't drift from what scarn actually uses, and it's byte-for-byte what `scarn config`
 prints when there's no config file (checked by hand at 62e1a6f: that output loads back
 and prints the same text again).
-*Rejected:* copying `scarn.example.toml`. It isn't the defaults: it adds
-`capabilities = ["kb-mcp"]` to claude and replaces the implicit `default` knowledge base
-with `[kb.sources.team]`. *Rejected:* an embedded static file. It would be a second copy
+*Rejected:* copying `scarn.example.toml`. It isn't the defaults: it
+replaces the implicit `default` knowledge base with `[kb.sources.team]`. *Rejected:* an embedded static file. It would be a second copy
 of the defaults to keep in sync.
 *Consequence, accepted:* an `[agents.<name>]` table replaces the preset wholesale, and
 `[kb]`/`[limits]` replace whole tables (config.rs module doc), so the written file pins

@@ -220,6 +220,7 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     cmd.args(&args)
         .current_dir(inv.cwd)
         .envs(&inv.agent.env)
+        .envs(inv.readonly.then_some((crate::tools::READONLY_ENV, "1")))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(if inv.agent.prompt_via == PromptVia::Stdin { Stdio::piped() } else { Stdio::null() });
@@ -587,6 +588,35 @@ mod stop_tests {
         assert!(dir.path().join("r1p0-test.usage.json").exists());
         let u = out.usage.unwrap();
         assert!((u.credits - 2.06492).abs() < 1e-9 && u.input == 4, "{u:?}");
+    }
+
+    #[test]
+    fn only_read_only_runs_get_scarn_readonly() {
+        let _turn = TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let agent = sh_agent("echo \"ro=${SCARN_READONLY:-unset}\"");
+        let said = |readonly: bool| {
+            let label = format!("r1p0-ro-{readonly}");
+            run_full(&Invocation {
+                agent_name: "sh",
+                agent: &agent,
+                prompt: "hi",
+                prompt_file: &dir.path().join(format!("{label}.prompt.md")),
+                out_file: &dir.path().join(format!("{label}.md")),
+                cwd: dir.path(),
+                readonly,
+                label: &label,
+                extra_args: &[],
+            })
+            .unwrap()
+            .report
+            .trim()
+            .to_string()
+        };
+        assert_eq!(said(true), "ro=1");
+        // Other runs inherit scarn's environment unchanged.
+        let inherited = std::env::var(crate::tools::READONLY_ENV).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "unset".into());
+        assert_eq!(said(false), format!("ro={inherited}"));
     }
 
     #[test]

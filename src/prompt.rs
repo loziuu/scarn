@@ -1,5 +1,5 @@
 //! The harness's own prompts (common, profile, triage, environment, chat,
-//! compact, discuss): embedded defaults, overridable per file from
+//! compact, discuss, tools): embedded defaults, overridable per file from
 //! `~/.config/scarn/prompts/`. Workflow steps are step files instead
 //! (`workflow::defs`).
 
@@ -17,6 +17,7 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("chat.md", include_str!("../prompts/chat.md")),
     ("compact.md", include_str!("../prompts/compact.md")),
     ("discuss.md", include_str!("../prompts/discuss.md")),
+    ("tools.md", include_str!("../prompts/tools.md")),
 ];
 
 pub fn names() -> impl Iterator<Item = &'static str> {

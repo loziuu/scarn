@@ -31,15 +31,18 @@ default_agent = "claude"
 # "none" (the default otherwise). Works mixing agents show both: `$0.42 + 12.4 AIC`.
 [agents.claude]
 command = "claude"
-args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep"]
-readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*)"]
+# raggamuffin's MCP tools are disallowed: scarn retrieves from the knowledge base
+# itself. Drop `--disallowedTools` and add "kb-mcp" to `capabilities` to let
+# Claude search further on its own.
+args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--disallowedTools", "mcp__raggamuffin"]
+readonly_args = ["-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep,Bash(git:*),Bash(scarn tools:*),Bash(scarn kb:*)", "--disallowedTools", "mcp__raggamuffin"]
 output = "claude-stream-json"
 usage = "claude-stream"
 resume = ["--resume", "{session_id}"]
 # Added to every chat turn, `{chat_dir}` = the conversation's directory: gives each
 # conversation its own Claude memory, so /clear really starts over.
 chat_args = ["--settings", '{"autoMemoryDirectory":"{chat_dir}/memory"}']
-capabilities = ["kb-mcp"]   # it has raggamuffin's MCP tools too; add "browser" for firedrill
+capabilities = []   # add "browser" for firedrill
 
 # [agents.codex]
 # command = "codex"

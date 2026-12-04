@@ -11,6 +11,7 @@ use crate::config::{BUILTIN_STEPS, Config};
 use crate::git;
 use crate::kb;
 use crate::state::State;
+use crate::tools;
 use crate::ui::{BOLD, DIM, GREEN, RED, RESET, tokens};
 use crate::workflow::defs::{self, Layers};
 
@@ -90,7 +91,7 @@ pub fn work_details(s: &State, u: &Usage) -> String {
     )
 }
 
-/// Git, config, the agent of every step, workflows and knowledge bases.
+/// Git, config, the agent of every step, workflows, tools and knowledge bases.
 pub fn doctor(cwd: &Path) -> Result<String> {
     let mut o = String::new();
     let ok = |b: bool| if b { format!("{GREEN}ok{RESET}") } else { format!("{RED}missing{RESET}") };
@@ -139,6 +140,14 @@ pub fn doctor(cwd: &Path) -> Result<String> {
         let _ = writeln!(o, "  steps and workflows {}", ok(true));
     }
     for p in &problems {
+        let _ = writeln!(o, "  {RED}problem{RESET} {p}");
+    }
+    // Tool files: every broken one, shadowed ones too (docs/tools.md TL4).
+    let _ = writeln!(o, "\ntools");
+    for t in &tools::available(&layers, &cfg, false).tools {
+        let _ = writeln!(o, "  {:<12} {DIM}{}{RESET}", t.name, t.source);
+    }
+    for p in tools::check(&layers) {
         let _ = writeln!(o, "  {RED}problem{RESET} {p}");
     }
     let _ = write!(o, "\nknowledge base");
@@ -224,9 +233,25 @@ mod tests {
     fn doctor_reports_each_section_on_its_own_line() {
         let repo = tempfile::tempdir().unwrap();
         let out = plain(&doctor(repo.path()).unwrap());
-        for section in ["git root", "config", "steps", "workflows", "knowledge base"] {
+        for section in ["git root", "config", "steps", "workflows", "tools", "knowledge base"] {
             assert!(out.lines().any(|l| l.starts_with(section)), "no `{section}` line in:\n{out}");
         }
         assert!(!out.contains('\x1b'));
+    }
+
+    #[test]
+    fn doctor_lists_tools_and_reports_each_broken_tool_file() {
+        let repo = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").arg("init").arg("-q").current_dir(repo.path()).status().unwrap().success());
+        let tools = repo.path().join(".scarn/tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("db.md"), "---\ndescription: Query the dev database.\nrun: ./db.sh\n---\n").unwrap();
+        std::fs::write(tools.join("kb.md"), "---\ndescription: Mine.\nrun: ./kb.sh\n---\n").unwrap();
+        std::fs::write(tools.join("norun.md"), "---\ndescription: No run.\n---\n").unwrap();
+        let out = plain(&doctor(repo.path()).unwrap());
+        let section: Vec<&str> = out.lines().skip_while(|l| *l != "tools").skip(1).take_while(|l| !l.is_empty()).collect();
+        assert!(section.iter().any(|l| l.trim_start().starts_with("db") && l.contains(".scarn/tools/db.md")), "{out}");
+        assert!(section.iter().any(|l| l.contains("problem") && l.contains("kb.md: `kb` is reserved")), "{out}");
+        assert!(section.iter().any(|l| l.contains("problem") && l.contains("norun.md: frontmatter: missing field `run`")), "{out}");
     }
 }

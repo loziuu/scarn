@@ -21,6 +21,8 @@ scarn resume [slug]                # continue after a pause or a crash
 scarn list | scarn drop <slug>     # list shows each work's cost and tokens
 scarn rename <slug> <new name>     # then: scarn resume <new-slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
+scarn tools [name]                 # the tools agents are told about (see Tools)
+scarn tools run <name> [args…]     # run a tool from .scarn/tools/
 scarn config [--prompt triage.md | --step review | --workflow bug]
 ```
 
@@ -355,6 +357,50 @@ scarn logs one line, uses the others and carries on. `scarn doctor` checks each 
 
 Use a source's `filters` (`space`, `repo`) to keep hits on the project. Without
 filters, the whole index is fair game. `top_k` and `min_score` can be set per source.
+
+## Tools
+
+Every agent scarn runs is told which tools it has: each workflow step's prompt and
+the chat's first prompt get a "Tools scarn provides" list, one line per tool. A
+resumed chat turn gets one line naming them, in case the agent compacted its own
+conversation. `scarn tools` prints the same list, and `scarn tools <name>` one tool's
+details. Only tools that work now are listed: `scarn kb` is there when at least one
+knowledge base is enabled.
+
+Your own tools are markdown files, one per tool, looked up in `<repo>/.scarn/tools/`
+first, then `~/.config/scarn/tools/` (`$XDG_CONFIG_HOME/scarn/tools/`). The file name
+is the tool's name (lowercase letters, digits, `-` and `_`; not `kb` or `run`). A repo
+tool wins over one of yours with the same name. Only `*.md` files directly in the
+folder count, so scripts can live next to them.
+
+```markdown
+---
+description: Query the dev database (a read-only replica). Use it to check what data looks like.
+run: ./db-query.sh            # or a list: [python3, ./db.py, --replica]
+usage: '"<sql>"'              # optional: the arguments, as the agent should type them
+readonly: true                # optional, default false
+---
+Runs one SQL statement against the dev replica and prints the rows as TSV.
+Example: scarn tools run db "select count(*) from users"
+```
+
+`description` and `run` are required; other keys are an error. The body is shown by
+`scarn tools <name>`, never put in a prompt. A file that can't be used is skipped
+with a warning (`scarn tools` prints it, `scarn doctor` lists it), and the other tools
+still work.
+
+Agents run a tool with `scarn tools run <name> [args…]`. scarn runs `run` as given,
+with no shell, and appends the agent's arguments unchanged. A program starting with
+`./` or `../` is found next to the tool file; anything else on `PATH`. The tool runs
+in the git root with `SCARN_TOOL_DIR` set to its file's folder, and scarn exits with
+its exit code.
+
+**Read-only runs** (review, triage, the chat while a workflow runs, the thread's
+discussion agent) get `SCARN_READONLY=1`. Their prompts list only `readonly: true`
+tools, `scarn tools` lists only those, and `scarn tools run` refuses the others
+(exit code 2). This guards against mistakes; it isn't a sandbox. The Claude preset's
+`readonly_args` allow `Bash(scarn tools:*)` and `Bash(scarn kb:*)`; a config written
+by `scarn init` before that needs them added by hand.
 
 ## Configuration
 
