@@ -39,15 +39,30 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
 | `/kb <query>` | attach knowledge-base results to your next message |
 | `/kb on` / `/kb off` | search the knowledge base for every message (off by default) |
-| `/compact [focus]` | the agent summarizes the conversation and the summary replaces it, so every agent starts a new session from it. `focus` names what to keep most. The full transcript is kept on disk |
+| `/compact [focus]` | the agent summarizes the conversation and the summary replaces it, so every agent starts a new session from it. `focus` names what to keep most. The full conversation stays in `~/.scarn/scarn.db` |
 | `/clear` (or `/new`) | clear the window and forget the conversation. The next message starts fresh, in a new chat directory |
+| `/chats [n]` | this project's earlier chats, the latest first, `n` per page (10 by default, up to 100), with `Next page`/`Previous page`. Each shows when it was last used, how many messages it has and its first message. Pick one (Enter) to resume it: its messages come back (from the last `/compact` summary on), the next message is stored with it, in its folder, and agents with a `resume` setting pick up their own session. The chat you were in stays stored. While a workflow runs, the first page is printed and resuming waits until it's done or paused |
 | `/help`, `/quit` | `/quit` (or Ctrl-C in the dashboard when nothing runs) asks whether to save the conversation, discard it, or stay |
 
 Agents with a `resume` setting keep their own session between messages. For Claude
 that's `--resume {session_id}`, so each turn sends only the new message. Agents
-without one get the conversation replayed, capped at about 40k characters. Each
-conversation is saved under `~/.scarn/work/<project>/chats/<time>/`; when you
-leave you can discard it instead, which deletes that folder.
+without one get the conversation replayed, capped at about 40k characters.
+
+Chats are stored in one SQLite database for all projects, `~/.scarn/scarn.db`,
+which holds three tables:
+- `chats`: one row per conversation, with its project and folder.
+- `turns`: every message in order, with the time and what each answer cost. A
+  `/compact` adds the summary after the turns it replaced and keeps those turns.
+- `agent_sessions`: which agent session ids (for example Claude's) ran in which chat.
+
+Each chat also has a folder, `~/.scarn/work/<project>/chats/<time>/`, which keeps the
+agents' prompts, outputs and memory. A chat gets its row with its first answer. When
+you leave, you can discard the chat instead of saving it, which deletes the row and
+the folder. If the database can't be opened, the chat still works, but its turns are
+only in the prompt and output files. `/chats` lists this project's stored chats and
+resumes the one you pick; discarding a resumed chat when you leave deletes all of it,
+also what was said before you resumed it. Each answer's turn also keeps the id of the
+agent session that gave it, so a resumed chat can resume that session.
 
 In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
 needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in

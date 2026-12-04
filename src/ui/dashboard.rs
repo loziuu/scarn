@@ -1618,6 +1618,21 @@ impl App {
         self.paint_selection(f);
     }
 
+    /// The "agent is working" tail under a conversation (chat or workflow
+    /// thread): a spinner and the agent's last few output lines.
+    fn working_rows(&self, a: &AgentPane, gap: bool, width: usize) -> Vec<Line<'static>> {
+        let muted = Style::new().fg(c(MUTED));
+        let mut rows = vec![];
+        if gap {
+            rows.extend([Line::default(), Line::default()]);
+        }
+        rows.push(Line::styled(format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
+        for l in a.lines.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+            rows.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
+        }
+        rows
+    }
+
     fn spinner(&self) -> &'static str {
         SPINNER[(self.started.elapsed().as_millis() / 80) as usize % SPINNER.len()]
     }
@@ -2081,7 +2096,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(border))
             .title(Line::from(format!(" Workflow thread · {slug} · {n_open} open ")).fg(border).bold());
-        let inner = block.inner(conv).inner(Margin { horizontal: 1, vertical: 0 });
+        let inner = block.inner(conv).inner(Margin { horizontal: 2, vertical: 1 });
         self.region(Region::Thread, inner);
         f.render_widget(block, conv);
         let width = (inner.width as usize).min(CHAT_MAX_WIDTH);
@@ -2132,9 +2147,7 @@ impl App {
                     Some(s) => {
                         let bar = Span::styled("▍", Style::new().fg(c(OK)));
                         rows.push(Line::from(vec![bar.clone(), Span::styled(format!("✓ settled · {} · {k} of {total}", card.title), Style::new().fg(c(OK)))]));
-                        for (i, l) in wrap(&s.text.replace('\n', " "), w.saturating_sub(2)).into_iter().enumerate() {
-                            rows.push(Line::from(vec![bar.clone(), Span::from(format!("{}{l}", if i == 0 { "→ " } else { "  " }))]));
-                        }
+                        rows.extend(barred(&bar, &s.text, w));
                     }
                     None => {
                         let bar = Span::styled("▍", Style::new().fg(c(WARN)));
@@ -2151,11 +2164,7 @@ impl App {
                         if !r.is_open() {
                             continue;
                         }
-                        for l in card.body.lines() {
-                            for wl in wrap(l, w) {
-                                rows.push(Line::from(vec![bar.clone(), Span::from(wl)]));
-                            }
-                        }
+                        rows.extend(barred(&bar, &card.body, w));
                         for (i, o) in card.options.iter().enumerate() {
                             let rec = card.recommended == Some(i);
                             let chip = if rec { Style::new().fg(c(INK)).bg(c(WARN)) } else { Style::new().fg(c(SOFT)).bg(c(CHIP)) };
@@ -2172,42 +2181,30 @@ impl App {
                 }
             }
             for m in &r.messages {
-                match &m.who {
-                    Who::You => {
+                let (role, who) = match &m.who {
+                    Who::You => ("user", ""),
+                    Who::Agent(a) => ("assistant", a.as_str()),
+                    Who::Note => ("note", ""),
+                };
+                rows.extend(message_rows(role, who, &strip_ansi(&m.text), &clock(&m.at), false, width, self.accent));
+                if let Who::Agent(_) = &m.who {
+                    if !m.proposals.is_empty() {
                         rows.push(Line::default());
-                        rows.push(Line::from(vec![Span::styled("you", Style::new().fg(self.accent).bold()), Span::styled(format!(" · {}", clock(&m.at)), muted)]));
-                        for l in m.text.lines() {
-                            rows.extend(wrap(l, w).into_iter().map(|t| Line::from(format!("  {t}"))));
-                        }
                     }
-                    Who::Agent(a) => {
-                        rows.push(Line::default());
-                        rows.push(Line::from(vec![Span::styled(a.clone(), Style::new().fg(c(INFO)).bold()), Span::styled(format!(" · read-only · {}", clock(&m.at)), muted)]));
-                        rows.extend(markdown_rows_spaced(&strip_ansi(&m.text), w));
-                        for p in &m.proposals {
-                            let live = r.is_open() && r.card(p.card).is_some_and(|c| c.is_open());
-                            let style = if live { Style::new().fg(c(WARN)) } else { muted };
-                            let mut spans = vec![Span::styled(format!("  Settle {} on: {}", p.card, p.answer.replace('\n', " ")), style)];
-                            if live {
-                                spans.push(Span::styled("   Alt-Y accept  Alt-E edit", muted));
-                            }
-                            rows.push(Line::from(spans));
+                    for p in &m.proposals {
+                        let live = r.is_open() && r.card(p.card).is_some_and(|c| c.is_open());
+                        let style = if live { Style::new().fg(c(WARN)) } else { muted };
+                        let mut spans = vec![Span::styled(format!("  Settle {} on: {}", p.card, p.answer.replace('\n', " ")), style)];
+                        if live {
+                            spans.push(Span::styled("   Alt-Y accept  Alt-E edit", muted));
                         }
-                    }
-                    Who::Note => {
-                        for l in wrap(&strip_ansi(&m.text), w) {
-                            rows.push(Line::styled(format!("· {l}"), Style::new().fg(c(SOFT))));
-                        }
+                        rows.push(Line::from(spans));
                     }
                 }
             }
         }
         if let Some(a) = self.discussing() {
-            rows.push(Line::default());
-            rows.push(Line::styled(format!("{} {} is answering · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
-            for l in a.lines.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
-                rows.extend(wrap(l, w.saturating_sub(4)).into_iter().map(|t| Line::from(vec![Span::styled("  │ ", muted), Span::styled(t, muted)])));
-            }
+            rows.extend(self.working_rows(a, !rows.is_empty(), width));
         }
         if self.thread.open().is_none() {
             if !rows.is_empty() {
@@ -2285,7 +2282,6 @@ impl App {
         self.region(Region::Chat, inner);
         f.render_widget(block, conv);
         let width = (inner.width as usize).min(CHAT_MAX_WIDTH);
-        let muted = Style::new().fg(c(MUTED));
         let mut cache = self.chat_rows.borrow_mut();
         if cache.width != width {
             *cache = ChatRows { width, entries: vec![] };
@@ -2295,16 +2291,7 @@ impl App {
         }
         let cached: usize = cache.entries.iter().map(Vec::len).sum();
         // The live answer changes every frame, so it's never cached.
-        let mut live: Vec<Line<'static>> = vec![];
-        if let Some(a) = busy {
-            if cached > 0 {
-                live.extend([Line::default(), Line::default()]);
-            }
-            live.push(Line::styled(format!("{} {} is working · {}s", self.spinner(), a.agent, a.started.elapsed().as_secs()), Style::new().fg(c(INFO))));
-            for l in a.lines.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
-                live.extend(wrap(l, width.saturating_sub(4)).into_iter().map(|w| Line::from(vec![Span::styled("  │ ", muted), Span::styled(w, muted)])));
-            }
-        }
+        let live = busy.map(|a| self.working_rows(a, cached > 0, width)).unwrap_or_default();
         let total = cached + live.len();
         let height = inner.height as usize;
         let shown = tail_range(total, height, self.chat_scroll);
@@ -2331,30 +2318,36 @@ impl App {
 const CHAT_MAX_WIDTH: usize = 100;
 
 /// One chat entry's rows at `width`, led by the gap that parts it from the
-/// entry above unless it's the first.
+/// entry above unless it's the first. The workflow thread renders its
+/// messages with this too, so both read the same.
 fn chat_entry_rows(e: &ChatEntry, first: bool, width: usize, accent: Color) -> Vec<Line<'static>> {
+    message_rows(&e.role, &e.who, &e.text, &e.at, first, width, accent)
+}
+
+/// A message's rows: `role` is user | assistant | anything else (a notice).
+fn message_rows(role: &str, who: &str, text: &str, at: &str, first: bool, width: usize, accent: Color) -> Vec<Line<'static>> {
     let muted = Style::new().fg(c(MUTED));
     let header = |who: &str, color: Color| {
-        Line::from(vec![Span::styled("▍ ", Style::new().fg(color)), Span::styled(who.to_string(), Style::new().fg(color).bold()), Span::styled(format!(" · {}", e.at), muted)])
+        Line::from(vec![Span::styled("▍ ", Style::new().fg(color)), Span::styled(who.to_string(), Style::new().fg(color).bold()), Span::styled(format!(" · {at}"), muted)])
     };
-    let notice = !matches!(e.role.as_str(), "user" | "assistant");
+    let notice = !matches!(role, "user" | "assistant");
     let mut rows = vec![];
     if !first {
         rows.extend(std::iter::repeat_n(Line::default(), if notice { 1 } else { 2 }));
     }
-    match e.role.as_str() {
+    match role {
         "user" => {
             rows.push(header("you", accent));
-            for l in e.text.lines() {
+            for l in text.lines() {
                 rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::from(format!("  {w}"))));
             }
         }
         "assistant" => {
-            rows.push(header(&e.who, c(INFO)));
-            rows.extend(markdown_rows_spaced(&e.text, width.saturating_sub(2)));
+            rows.push(header(who, c(INFO)));
+            rows.extend(markdown_rows_spaced(text, width.saturating_sub(2)));
         }
         _ => {
-            for l in e.text.lines() {
+            for l in text.lines() {
                 rows.extend(wrap(l, width.saturating_sub(2)).into_iter().map(|w| Line::styled(format!("· {w}"), Style::new().fg(c(SOFT)))));
             }
         }
@@ -2929,6 +2922,19 @@ fn scrollbar(f: &mut Frame, column: Rect, total: usize, top: usize, border: Colo
         .thumb_symbol("┃")
         .thumb_style(Style::new().fg(if focused { border } else { c(MUTED) }));
     f.render_stateful_widget(bar, column, &mut state);
+}
+
+/// `text` as markdown rows `width` wide, each led by a card's `bar`.
+fn barred(bar: &Span<'static>, text: &str, width: usize) -> Vec<Line<'static>> {
+    markdown_rows(&strip_ansi(text), width.saturating_sub(1))
+        .into_iter()
+        .map(unindent)
+        .map(|l| {
+            let mut spans = vec![bar.clone(), Span::from(" ")];
+            spans.extend(l.spans);
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// Drops the two-column margin `markdown_rows` gives chat answers.
@@ -3678,7 +3684,7 @@ mod render_tests {
         assert_eq!(app.thread_sel, 3, "wraps round, still skipping card 2");
         let s = screen(&app, 140, 50);
         assert!(s.contains("✓ settled · design asks · 2 of 3"), "{s}");
-        assert!(s.contains("→ Table items_archive, kept apart from items"), "the full answer, not its number\n{s}");
+        assert!(s.contains("▍ Table items_archive, kept apart from items"), "the full answer, not its number\n{s}");
         assert!(s.contains("Workflow thread · archive-items · 2 open"), "{s}");
         // Alt-N on card 3 sends that option's text.
         alt(&mut app, '1');

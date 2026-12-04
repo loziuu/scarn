@@ -4,6 +4,7 @@
 mod agent;
 mod chat;
 mod config;
+mod db;
 mod git;
 mod kb;
 mod prompt;
@@ -171,21 +172,22 @@ fn interactive(
 }
 
 fn run(cwd: &Path, request: String) -> Result<Option<(workflow::Outcome, String)>> {
-    let Some((cfg, st)) = prepare_new(cwd, request, String::new())? else { return Ok(None) };
+    let cfg = Config::load(Some(&git::root(cwd)?))?;
+    let Some((cfg, st)) = prepare_new(cwd, cfg, request, String::new())? else { return Ok(None) };
     let slug = st.slug.clone();
     Ok(Some((workflow::Engine::new(cfg, st).run()?, slug)))
 }
 
 fn resume(cwd: &Path, slug: Option<String>) -> Result<Option<(workflow::Outcome, String)>> {
-    let Some((cfg, st)) = prepare_resume(cwd, slug)? else { return Ok(None) };
+    let cfg = Config::load(Some(&git::root(cwd)?))?;
+    let Some((cfg, st)) = prepare_resume(cwd, cfg, slug)? else { return Ok(None) };
     let slug = st.slug.clone();
     Ok(Some((workflow::Engine::new(cfg, st).run()?, slug)))
 }
 
 /// A new piece of work, ready for the engine; None if the user backed out.
-fn prepare_new(cwd: &Path, request: String, chat_context: String) -> Result<Option<(Config, State)>> {
+fn prepare_new(cwd: &Path, cfg: Config, request: String, chat_context: String) -> Result<Option<(Config, State)>> {
     let root = git::root(cwd)?;
-    let cfg = Config::load(Some(&root))?;
     for s in State::list(&root).iter().filter(|s| !s.is_done()) {
         if s.request.eq_ignore_ascii_case(&request) {
             bail!("this request is already open as `{}`: scarn resume {}", s.slug, s.slug);
@@ -237,9 +239,8 @@ fn prepare_new(cwd: &Path, request: String, chat_context: String) -> Result<Opti
 }
 
 /// Unfinished work, ready for the engine; None if the user backed out.
-fn prepare_resume(cwd: &Path, slug: Option<String>) -> Result<Option<(Config, State)>> {
+fn prepare_resume(cwd: &Path, cfg: Config, slug: Option<String>) -> Result<Option<(Config, State)>> {
     let root = git::root(cwd)?;
-    let cfg = Config::load(Some(&root))?;
     let open: Vec<State> = State::list(&root).into_iter().filter(|s| !s.is_done()).collect();
     let mut st = match slug {
         Some(s) => State::load(&state::slug_dir(&root, &s)).with_context(|| format!("no work named `{s}` here"))?,
@@ -287,7 +288,9 @@ fn chat_session(cwd: &Path, flag: Option<ui::Mode>, agent: Option<String>) -> Re
     let root = git::root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cfg = Config::load(Some(&root))?;
     ui::init(ui::resolve_mode(flag, &cfg.ui), &cfg.ui)?;
-    let session = match chat::ChatSession::new(root.clone(), cfg, agent) {
+    // Read once; the chat's changes go here and the workflows read them.
+    let live = config::Live::new(cfg);
+    let session = match chat::ChatSession::new(root.clone(), live.clone(), agent) {
         Ok(s) => s,
         Err(e) => {
             ui::close("");
@@ -305,8 +308,8 @@ fn chat_session(cwd: &Path, flag: Option<ui::Mode>, agent: Option<String>) -> Re
         ui::workflow_active(true);
         let prepared = match cmd {
             chat::Command::Quit => break,
-            chat::Command::Run { request, context } => prepare_new(&root, request, context),
-            chat::Command::Resume(slug) => prepare_resume(&root, slug),
+            chat::Command::Run { request, context } => prepare_new(&root, live.get(), request, context),
+            chat::Command::Resume(slug) => prepare_resume(&root, live.get(), slug),
         };
         let msg = match prepared {
             Ok(None) => "The workflow didn't start.".to_string(),
@@ -315,7 +318,7 @@ fn chat_session(cwd: &Path, flag: Option<ui::Mode>, agent: Option<String>) -> Re
             Ok(Some((cfg, st))) => {
                 let slug = st.slug.clone();
                 *shared.work.lock().unwrap() = Some(chat::ActiveWork { slug: slug.clone(), state_md: st.md_path(), dir: st.dir() });
-                let r = workflow::Engine::new(cfg, st).run();
+                let r = workflow::Engine::new(cfg, st).live(live.clone()).run();
                 *shared.work.lock().unwrap() = None;
                 match r {
                     Ok(workflow::Outcome::Done) => format!("Workflow `{slug}` is done. Commit and open the PR when you're ready; scarn never commits."),

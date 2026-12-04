@@ -372,6 +372,13 @@ fn with_head(head: &[&'static str], rest: Vec<&'static str>) -> Vec<String> {
     v(&all)
 }
 
+#[test]
+fn unnumber_drops_the_agents_own_numbering() {
+    let mut c: Vec<String> = ["1. a", " 2) b", "10. c", "no number", "2026 was a year", "3.5 stays"].map(String::from).to_vec();
+    unnumber(&mut c);
+    assert_eq!(c, ["a", "b", "c", "no number", "2026 was a year", "3.5 stays"]);
+}
+
 // -------------------------------------------- 1. the shipped workflows
 
 #[test]
@@ -1242,4 +1249,34 @@ fn questions_the_final_check_left_open_are_settled_before_it_runs_again() {
     let t = Thread::load(&e.st.dir()).0;
     assert!(t.open().is_none(), "no round left open");
     assert_eq!(asks_of(&t).closed, Some(Closed::Settled));
+}
+
+#[test]
+fn chat_kb_switch_beats_the_step_settings() {
+    let h = H::new();
+    let agent = h.cfg().agents["fake"].clone();
+    let mut st = h.state();
+    st.context.push(crate::kb::Hit { label: "Cursor design".into(), text: "cursors are opaque".into(), ..Default::default() });
+
+    let e = h.engine(st.clone());
+    assert!(e.common_vars(true, &agent)["kb"].contains("cursors are opaque"), "no switch: the step's setting holds");
+    assert!(e.common_vars(false, &agent)["kb"].is_empty());
+
+    let mut cfg = h.cfg();
+    cfg.kb.force = Some(false);
+    assert!(h.engine_with(cfg.clone(), st.clone()).common_vars(true, &agent)["kb"].is_empty(), "/kb off: no step gets it");
+    cfg.kb.force = Some(true);
+    assert!(h.engine_with(cfg, st).common_vars(false, &agent)["kb"].contains("cursors are opaque"), "/kb on: every step gets it");
+}
+
+#[test]
+fn a_chat_started_workflow_reads_the_chats_config_before_every_step() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"}));
+    let live = crate::config::Live::new(h.cfg());
+    let mut e = h.engine_with(h.cfg(), h.state()).live(live.clone());
+    // Changed after the engine was made, as `/agent` in the chat would.
+    live.update(|c| c.use_agent("other"));
+    e.run().unwrap();
+    assert_eq!(h.prompt("implement").1, "other", "a step without an agent of its own follows /agent");
 }

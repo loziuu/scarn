@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::agent::{self, Invocation, NoSession, RunOutput, Stopped};
-use crate::config::{AgentConfig, Config};
+use crate::config::{AgentConfig, Config, Live};
 use crate::git;
 use crate::kb::{self, KnowledgeBases};
 use crate::prompt;
@@ -57,6 +57,9 @@ pub struct Engine {
     /// The work's questions and gates (`docs/workflow-thread.md`), saved to
     /// `thread.json`; loaded when `run` starts.
     thread: Thread,
+    /// The chat's config, when the chat started this work: `cfg` is
+    /// refreshed from it before every step.
+    live: Option<Live>,
 }
 
 /// How the user settled a single-card round (`Engine::decide`).
@@ -164,7 +167,15 @@ impl Engine {
 
     fn with(cfg: Config, st: State, layers: Layers, runner: Box<Runner>) -> Engine {
         let kb = KnowledgeBases::from_config(&cfg.kb);
-        Engine { cfg, st, kb, layers, runner, last: None, thread: Thread::default() }
+        Engine { cfg, st, kb, layers, runner, last: None, thread: Thread::default(), live: None }
+    }
+
+    /// Follows the chat's config: what's changed there (`/agent`, `/kb`)
+    /// applies from the next step on.
+    pub fn live(mut self, live: Live) -> Engine {
+        self.cfg = live.get();
+        self.live = Some(live);
+        self
     }
 
     fn root(&self) -> &Path {
@@ -194,6 +205,9 @@ impl Engine {
         loop {
             if self.st.at == Pos::Done {
                 return Ok(Outcome::Done);
+            }
+            if let Some(l) = &self.live {
+                self.cfg = l.get();
             }
             let step = match (self.st.held, self.st.at) {
                 (Some(h), _) => self.limit_reached(h),
@@ -482,7 +496,14 @@ impl Engine {
 
     // ---------------------------------------------------------------- agents
 
+    /// A step's knowledge-base switch: the chat's `/kb on|off` beats what
+    /// the config and the workflow resolved.
+    fn kb_on(&self, configured: bool) -> bool {
+        self.cfg.kb.force.unwrap_or(configured)
+    }
+
     fn common_vars(&self, kb: bool, agent: &AgentConfig) -> HashMap<String, String> {
+        let kb = self.kb_on(kb);
         let st = &self.st;
         let mut v = HashMap::new();
         let mut put = |k: &str, val: String| {
@@ -970,7 +991,7 @@ impl Engine {
     }
 
     fn kb_fetch(&mut self, step: &str, on: bool) {
-        if !on {
+        if !self.kb_on(on) {
             return;
         }
         let Some(kb) = &self.kb else { return };
@@ -1063,7 +1084,8 @@ impl Engine {
         let mut feedback = vec![];
         loop {
             let req = self.builtin_req("triage", SCHEMA_TRIAGE)?.readonly().var("workflows", list.clone()).feedback(feedback.clone());
-            let (t, report) = self.invoke::<TriageResult>(req)?;
+            let (mut t, report) = self.invoke::<TriageResult>(req)?;
+            unnumber(&mut t.criteria);
             let mut pick = workflows.iter().position(|w| w.name == t.workflow.trim());
             let mut b = String::new();
             line!(b, "Workflow: {}  ({})", pick.map(|i| workflows[i].name.as_str()).unwrap_or("unknown"), t.workflow);
@@ -1164,7 +1186,8 @@ impl Engine {
         feedback.extend(extra.iter().cloned());
         loop {
             let req = self.entry_req(e, SCHEMA_DESIGN)?.feedback(feedback.clone());
-            let (d, report) = self.invoke::<DesignResult>(req)?;
+            let (mut d, report) = self.invoke::<DesignResult>(req)?;
+            unnumber(&mut d.criteria);
             if let Some(p) = self.escalated(&d.common)? {
                 return Ok(Flow::Goto(p));
             }
@@ -1799,7 +1822,21 @@ const SCHEMA_ENV: &str = r#"{"summary": "", "asks": [], "escalate": null,
 const SCHEMA_DESIGN: &str = r#"{"summary": "", "asks": [], "escalate": null,
  "design_doc": "path, empty if you returned asks instead",
  "decisions": ["decision: why"],
- "criteria": ["numbered acceptance criteria from the doc, in order"]}"#;
+ "criteria": ["the doc's acceptance criteria, in order, without their numbers"]}"#;
+
+/// Drops a leading `1. ` / `1) ` an agent put on each criterion: scarn numbers
+/// them itself wherever it shows them.
+fn unnumber(criteria: &mut [String]) {
+    for c in criteria {
+        let t = c.trim_start();
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        if (1..=3).contains(&digits)
+            && let Some(rest) = t[digits..].strip_prefix(". ").or_else(|| t[digits..].strip_prefix(") "))
+        {
+            *c = rest.trim_start().to_string();
+        }
+    }
+}
 const SCHEMA_DIAGNOSE: &str = r#"{"summary": "", "asks": [], "escalate": null,
  "test": "name and file of the failing test",
  "failing_output": "the relevant failure lines",

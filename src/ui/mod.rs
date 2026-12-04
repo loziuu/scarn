@@ -305,7 +305,7 @@ pub fn strip_ansi(s: &str) -> String {
             }
             continue;
         }
-        if c == '\r' || (c.is_control() && c != '\t') {
+        if c == '\r' || (c.is_control() && c != '\t' && c != '\n') {
             continue;
         }
         out.push(c);
@@ -316,6 +316,11 @@ pub fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod spend_tests {
     use super::*;
+
+    #[test]
+    fn strip_ansi_keeps_line_breaks() {
+        assert_eq!(strip_ansi("\x1b[1mHow:\x1b[0m\r\n- a\n- b\x07"), "How:\n- a\n- b");
+    }
 
     #[test]
     fn a_finished_run_line_shows_the_units_its_agent_bills_in() {

@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,11 @@ pub struct KbConfig {
     /// The knowledge bases, by name. Empty: one raggamuffin at `url`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, KbSource>,
+    /// Set by the chat's `/kb on|off`: the chat searches with every message,
+    /// and every workflow step gets the retrieved text (or none does),
+    /// whatever the file says.
+    #[serde(skip)]
+    pub force: Option<bool>,
 }
 
 pub const DEFAULT_KB_URL: &str = "http://127.0.0.1:8080";
@@ -179,6 +185,7 @@ impl Default for KbConfig {
             steps: None,
             min_score: 0.0,
             sources: BTreeMap::new(),
+            force: None,
         }
     }
 }
@@ -566,7 +573,45 @@ pub fn home() -> PathBuf {
     HOME.get_or_init(|| tempfile::Builder::new().prefix("scarn-home-").tempdir().expect("temp home").keep()).clone()
 }
 
+/// The config of a chat session: read from the files once at startup, then
+/// shared by the chat and the workflows it starts. Changes made in the chat
+/// (`/agent`, `/kb on|off`) are written here; the chat reads it for every
+/// message and a workflow before every step, so both see the same settings.
+#[derive(Clone)]
+pub struct Live(Arc<RwLock<Config>>);
+
+impl Live {
+    pub fn new(cfg: Config) -> Live {
+        Live(Arc::new(RwLock::new(cfg)))
+    }
+
+    pub fn read(&self) -> RwLockReadGuard<'_, Config> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A copy, for code that holds a config of its own.
+    pub fn get(&self) -> Config {
+        self.read().clone()
+    }
+
+    pub fn update<T>(&self, f: impl FnOnce(&mut Config) -> T) -> T {
+        f(&mut self.0.write().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 impl Config {
+    /// Makes `name` the agent of the chat and of every step that doesn't
+    /// pick one itself (`default_agent`). Steps given an agent in their
+    /// frontmatter, `[steps]` or a workflow entry keep it.
+    pub fn use_agent(&mut self, name: &str) {
+        self.default_agent = name.to_string();
+        match self.steps.get_mut("chat") {
+            Some(StepSetting::Agent(a)) => *a = name.to_string(),
+            Some(StepSetting::Table(t)) => t.agent = Some(name.to_string()),
+            None => {}
+        }
+    }
+
     /// The built-in defaults, before any config file.
     pub fn builtin() -> Config {
         Config {
@@ -870,5 +915,17 @@ mod tests {
         assert!(!cfg.ui.dashboard.show_cost);
         std::fs::write(&repo, "nope = 1\n").unwrap();
         assert!(format!("{:#}", Config::load_files(std::slice::from_ref(&repo)).unwrap_err()).contains(&repo.display().to_string()));
+    }
+
+    #[test]
+    fn use_agent_sets_the_default_and_the_chats_agent_but_not_pinned_steps() {
+        let mut cfg = Config::load(None).unwrap();
+        cfg.steps.insert("chat".into(), StepSetting::Agent("claude".into()));
+        cfg.steps.insert("review".into(), StepSetting::Agent("claude".into()));
+        cfg.use_agent("codex");
+        assert_eq!(cfg.default_agent, "codex");
+        assert_eq!(cfg.agent_for("chat").unwrap().0, "codex");
+        assert_eq!(cfg.agent_for("design").unwrap().0, "codex");
+        assert_eq!(cfg.agent_for("review").unwrap().0, "claude");
     }
 }
