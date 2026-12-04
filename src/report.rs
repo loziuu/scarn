@@ -170,7 +170,7 @@ mod tests {
     fn a_work_with_both_agents_shows_both_units_in_rows_and_details() {
         let st = State { slug: "mixed".into(), created: "2026-11-30 14:02".into(), ..Default::default() };
         let u = Usage { cost: 0.42, credits: 12.4, output: 100, ..Default::default() };
-        let rows = work_rows(&[(st.clone(), u.clone())]);
+        let rows = work_rows(&[(st.clone(), u)]);
         assert!(rows[0].contains("$0.42 + 12.4 AIC"), "{rows:?}");
         assert!(work_details(&st, &u).contains("\nSpent     $0.42 + 12.4 AIC"));
         let copilot_only = Usage { credits: 2.0, ..Default::default() };

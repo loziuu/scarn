@@ -117,6 +117,7 @@ Saved
 const KEYS_DASHBOARD: &str = "\
 Keys (dashboard)
   Enter              send            Shift-Enter  new line
+  Shift-Backspace    delete word
   ↑↓ PgUp PgDn End   scroll the chat
   Ctrl-W             switch between the chat and the workflow
   c                  in the workflow view: open the chat pane under the agent output
@@ -829,6 +830,7 @@ mod tests {
     #[test]
     fn dashboard_keys_name_shift_enter_for_a_new_line() {
         assert!(KEYS_DASHBOARD.contains("Shift-Enter  new line"), "{KEYS_DASHBOARD}");
+        assert!(KEYS_DASHBOARD.contains("Shift-Backspace    delete word"), "{KEYS_DASHBOARD}");
         for key in ["Ctrl-T", "Tab / Shift-Tab", "Alt-1..9", "Alt-Y", "Alt-E", "pause the work"] {
             assert!(KEYS_DASHBOARD.contains(key), "{key}: {KEYS_DASHBOARD}");
         }

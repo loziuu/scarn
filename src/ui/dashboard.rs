@@ -967,6 +967,10 @@ impl App {
                 self.msg(Msg::Chat { role: "user".into(), who: "you".into(), text });
                 self.input.clear();
             }
+            KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.recall = None;
+                pop_word(&mut self.input);
+            }
             KeyCode::Backspace => {
                 self.recall = None;
                 self.input.pop();
@@ -1149,6 +1153,7 @@ impl App {
             KeyCode::Enter => self.thread_enter(),
             KeyCode::Tab => self.next_card(true),
             KeyCode::BackTab => self.next_card(false),
+            KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => pop_word(&mut self.thread_draft),
             KeyCode::Backspace => {
                 self.thread_draft.pop();
             }
@@ -2628,6 +2633,14 @@ fn styled_line(mut spans: Vec<Span<'static>>, cells: &[(char, Style)]) -> Line<'
     Line::from(spans)
 }
 
+/// `Shift-Backspace`: drops the whitespace at the end, then the word before
+/// it, like a shell's Ctrl-W. A newline counts as whitespace, so
+/// "one\ntwo" goes to "one\n", then "".
+fn pop_word(s: &mut String) {
+    let word = s.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+    s.truncate(word);
+}
+
 // -------------------------------------------------------------------- modals
 
 impl Modal {
@@ -2670,6 +2683,7 @@ impl Modal {
             match k.code {
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(Reply::Text(buf.trim().to_string())),
                 KeyCode::Char(c) => buf.push(c),
+                KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => pop_word(buf),
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -4278,6 +4292,108 @@ mod render_tests {
         assert!(m.key(key(KeyCode::Char('3'), KeyModifiers::NONE)).is_none());
         assert_eq!(m.input.as_deref(), Some("one\n2\n3"));
         assert!(matches!(m.key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)), Some(Reply::Text(t)) if t == "one\n2\n3"));
+    }
+
+    const SHIFT_BACKSPACE: KeyEvent = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+
+    #[test]
+    fn shift_backspace_deletes_words_in_the_chat() {
+        let (mut app, rx) = idle_chat();
+        let steps = |app: &mut App, text: &str, want: &[&str]| {
+            app.input = text.into();
+            for w in want {
+                app.key(SHIFT_BACKSPACE);
+                assert_eq!(app.input, *w, "from {text:?}");
+            }
+        };
+        steps(&mut app, "fix the bug", &["fix the ", "fix ", "", ""]);
+        steps(&mut app, "fix the  ", &["fix ", ""]);
+        steps(&mut app, "one\ntwo", &["one\n", ""]);
+        steps(&mut app, "zażółć gęślą", &["zażółć ", ""]);
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        // Plain Backspace still deletes one character.
+        app.input = "zażółć".into();
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "zażół");
+    }
+
+    #[test]
+    fn shift_backspace_ends_a_history_walk() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "A prompt");
+        type_in(&mut app, "draft");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "A prompt");
+        app.key(SHIFT_BACKSPACE);
+        assert_eq!(app.input, "A ");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "A ", "the old draft doesn't come back over the edit");
+    }
+
+    #[test]
+    fn shift_backspace_deletes_a_word_of_the_thread_draft() {
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "what about shared links");
+        app.key(SHIFT_BACKSPACE);
+        assert_eq!(app.thread_draft, "what about shared ");
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.thread_draft, "what about shared");
+        assert!(rx.try_recv().is_err(), "nothing sent to the thread");
+    }
+
+    #[test]
+    fn shift_backspace_deletes_a_word_in_dialog_inputs() {
+        let (tx, _rx) = mpsc::channel();
+        let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
+        for ch in "one\ntwo three".chars() {
+            assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
+        }
+        assert!(m.key(SHIFT_BACKSPACE).is_none(), "doesn't submit");
+        assert_eq!(m.input.as_deref(), Some("one\ntwo "));
+        assert!(m.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
+        assert_eq!(m.input.as_deref(), Some("one\ntwo"));
+        // "Type my own answer" on a question.
+        let (tx, _rx) = mpsc::channel();
+        let ask = Ask { question: "Which?".into(), options: vec!["a".into()], recommendation: None };
+        let mut m = Modal::new(Request::Question { step: "s".into(), ask }, tx);
+        assert!(m.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).is_none());
+        assert!(m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).is_none());
+        for ch in "keep it simple".chars() {
+            assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
+        }
+        assert!(m.key(SHIFT_BACKSPACE).is_none(), "doesn't submit");
+        assert_eq!(m.input.as_deref(), Some("keep it "));
+        assert!(m.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
+        assert_eq!(m.input.as_deref(), Some("keep it"));
+    }
+
+    #[test]
+    fn plain_backspace_still_deletes_one_character_everywhere() {
+        let (mut app, rx) = idle_chat();
+        type_in(&mut app, "fix the bug");
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "fix the bu");
+        app.input = "one\n".into();
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "one");
+        app.input.clear();
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.input, "");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "gęślą");
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.thread_draft, "gęśl");
+        assert!(rx.try_recv().is_err(), "nothing sent to the thread");
+        let (tx, _rx) = mpsc::channel();
+        let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
+        for ch in "two words".chars() {
+            assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
+        }
+        assert!(m.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
+        assert_eq!(m.input.as_deref(), Some("two word"));
     }
 
     // ------------------------------------------------------------- mouse

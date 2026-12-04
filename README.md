@@ -52,6 +52,9 @@ leave you can discard it instead, which deletes that folder.
 In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
 needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in
 others, such as GNOME Terminal or tmux without `extended-keys`, it sends like Enter.
+`Shift-Backspace` is delete word: it deletes the last word in the chat, the workflow
+thread and dialogs. Terminals without the kitty keyboard protocol (the same ones) treat
+it like Backspace, so it deletes one character.
 `↑` and `↓` recall the prompts sent before in this session, the way a shell does
 (`↓` past the newest gives back what you were typing); `PgUp`/`PgDn`, `End` and the
 wheel scroll the conversation.
