@@ -322,7 +322,7 @@ impl State {
     }
 
     /// Renames the work: its folder moves to the new slug, so
-    /// `scarn resume <new>` continues it. Returns the new slug (the name,
+    /// `/resume <new>` continues it. Returns the new slug (the name,
     /// slugified). The caller makes sure the work isn't running.
     pub fn rename(root: &Path, slug: &str, name: &str) -> Result<String> {
         let new = slugify(name);

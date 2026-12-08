@@ -93,7 +93,7 @@ pub struct Found {
 /// only tools that change nothing.
 pub fn available(layers: &Layers, cfg: &Config, readonly: bool) -> Found {
     let mut tools = vec![];
-    if KnowledgeBases::build(&cfg.kb).is_some() {
+    if KnowledgeBases::from_config(&cfg.kb).is_some() {
         tools.push(Tool {
             name: "kb".into(),
             description: "the team's docs and indexed code: designs, decisions, runbooks.".into(),
@@ -420,7 +420,10 @@ mod tests {
         let d = Dirs::new();
         assert_eq!(names(&available(&d.layers(), &with_kb(), false)), ["kb"]);
         assert!(available(&d.layers(), &no_kb(), false).tools.is_empty());
-        let t = &available(&d.layers(), &with_kb(), true).tools[0];
+        let mut off = with_kb();
+        off.kb.enabled = false;
+        assert!(available(&d.layers(), &off, false).tools.is_empty());
+        let t =&available(&d.layers(), &with_kb(), true).tools[0];
         assert_eq!((t.usage.as_str(), t.readonly, &t.source), ("scarn kb \"<query>\"", true, &ToolSource::Builtin));
     }
 

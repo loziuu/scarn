@@ -65,9 +65,8 @@ enum Msg {
     AgentEnd { label: String, secs: u64, ok: bool, usage: Option<Usage> },
     State(Box<State>),
     Ask(Request, Sender<Reply>),
-    Finish { outcome: String, ok: bool, done: Sender<()> },
     Chat { role: String, who: String, text: String },
-    ChatInfo { agent: String, kb_auto: bool, attached: usize },
+    ChatInfo { agent: String, kb_on: bool, attached: usize },
     ChatClear,
     Workflow(bool),
     Close(Sender<()>),
@@ -270,25 +269,14 @@ impl Frontend for Dashboard {
     fn state(&self, st: &State) {
         self.send(Msg::State(Box::new(st.clone())))
     }
-    fn finish(&self, outcome: &str, ok: bool) {
-        let (done, wait) = mpsc::channel();
-        if self.tx.send(Msg::Finish { outcome: outcome.into(), ok, done }).is_ok() {
-            let _ = wait.recv();
-        }
-        if let Some(t) = self.thread.lock().unwrap().take() {
-            let _ = t.join();
-        }
-        // Leave the outcome in the normal terminal too.
-        println!("{outcome}");
-    }
     fn chat_read(&self) -> Option<String> {
         self.inbox.lock().unwrap().recv().ok()
     }
     fn chat_message(&self, role: &str, who: &str, text: &str) {
         self.send(Msg::Chat { role: role.into(), who: who.into(), text: text.into() })
     }
-    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, _spent: &Usage) {
-        self.send(Msg::ChatInfo { agent: agent.into(), kb_auto, attached })
+    fn chat_info(&self, agent: &str, kb_on: bool, attached: usize, _spent: &Usage) {
+        self.send(Msg::ChatInfo { agent: agent.into(), kb_on, attached })
     }
     fn chat_clear(&self) {
         self.send(Msg::ChatClear)
@@ -436,7 +424,6 @@ enum Overlay {
     None,
     Modal(Modal),
     QuitConfirm,
-    Finished { outcome: String, ok: bool, done: Sender<()> },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -482,7 +469,7 @@ struct App {
     recall: Option<(usize, String)>,
     chat_scroll: usize,
     chat_agent: String,
-    kb_auto: bool,
+    kb_on: bool,
     attached: usize,
     accent: Color,
     st: Option<State>,
@@ -566,7 +553,7 @@ impl App {
             recall: None,
             chat_scroll: 0,
             chat_agent: String::new(),
-            kb_auto: false,
+            kb_on: false,
             attached: 0,
             accent,
             st: None,
@@ -731,19 +718,18 @@ impl App {
                 }
                 self.overlay = Overlay::Modal(Modal::new(req, reply));
             }
-            Msg::Finish { outcome, ok, done } => self.overlay = Overlay::Finished { outcome, ok, done },
             Msg::Chat { role, who, text } => {
                 let at = chrono::Local::now().format("%H:%M").to_string();
                 self.chat.push(ChatEntry { role, who, text, at });
                 self.chat_scroll = 0;
             }
-            Msg::ChatInfo { agent, kb_auto, attached } => {
+            Msg::ChatInfo { agent, kb_on, attached } => {
                 if !self.chat_mode && !self.workflow_active {
                     self.view = View::Chat;
                 }
                 self.chat_mode = true;
                 self.chat_agent = agent;
-                self.kb_auto = kb_auto;
+                self.kb_on = kb_on;
                 self.attached = attached;
             }
             Msg::ChatClear => {
@@ -867,18 +853,13 @@ impl App {
         self.selection.set(None);
         let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         match std::mem::replace(&mut self.overlay, Overlay::None) {
-            Overlay::Finished { outcome, ok, done } => {
-                let _ = done.send(());
-                self.quit = true;
-                let _ = (outcome, ok);
-            }
             Overlay::QuitConfirm => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     crate::agent::kill_all();
                     terminal_modes(false, self.cfg.mouse);
                     ratatui::restore();
                     if self.workflow_active || !self.chat_mode {
-                        eprintln!("Stopped. The interrupted step runs again on `scarn resume`.");
+                        eprintln!("Stopped. `/resume` in the chat runs the interrupted step again.");
                         std::process::exit(130);
                     }
                     eprintln!("Bye. The conversation is saved under ~/.scarn/work/.");
@@ -1600,19 +1581,13 @@ impl App {
                 c(ERR),
                 vec![
                     Line::from("The running agent is stopped. Everything up to the last finished step is saved;"),
-                    Line::from("`scarn resume` runs the interrupted step again."),
+                    Line::from("`/resume` in the chat runs the interrupted step again."),
                     Line::from(""),
                     Line::from(vec![Span::from(" y ").fg(c(INK)).bg(c(ERR)), Span::from(" quit    "), Span::from(" any other key ").fg(c(SOFT)).bg(c(CHIP)), Span::from(" stay")]),
                 ],
             ),
-            Overlay::Finished { outcome, ok, .. } => {
-                let mut lines: Vec<Line> = outcome.lines().map(|l| Line::from(l.to_string())).collect();
-                lines.push(Line::from(""));
-                lines.push(Line::from(" press any key to leave ".fg(c(SOFT)).bg(c(CHIP))));
-                draw_box(f, if *ok { " Finished " } else { " Stopped " }, if *ok { c(OK) } else { c(WARN) }, lines);
-            }
         }
-        if matches!(self.overlay, Overlay::QuitConfirm | Overlay::Finished { .. }) {
+        if matches!(self.overlay, Overlay::QuitConfirm) {
             self.regions.borrow_mut().clear();
         }
         self.paint_selection(f);
@@ -1654,7 +1629,7 @@ impl App {
                         Span::from("  Ctrl-W to watch").fg(c(MUTED)),
                     ],
                     Some(st) => vec![Span::from(format!("last workflow: {} ({})", st.slug, st.position())).fg(c(MUTED))],
-                    None => vec![Span::from(format!("knowledge base {}", if self.kb_auto { "on every message" } else { "on /kb" })).fg(c(MUTED))],
+                    None => vec![Span::from(format!("knowledge base {}", if self.kb_on { "on" } else { "off" })).fg(c(MUTED))],
                 },
             ),
             Some(st) => (
@@ -2224,7 +2199,7 @@ impl App {
             Line::from(vec![Span::from(" agent  ").fg(c(MUTED)), Span::from(self.chat_agent.clone()).fg(self.accent).bold()]),
             Line::from(vec![
                 Span::from(" kb     ").fg(c(MUTED)),
-                if self.kb_auto { Span::from("every message").fg(c(OK)) } else { Span::from("on /kb") },
+                if self.kb_on { Span::from("on").fg(c(OK)) } else { Span::from("off") },
             ]),
         ];
         if self.attached > 0 {
@@ -3838,7 +3813,7 @@ mod render_tests {
 
     fn chatting() -> App {
         let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
-        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 2 });
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_on: false, attached: 2 });
         app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: "how is pagination done in the items API?".into() });
         app.msg(Msg::Chat {
             role: "assistant".into(),
@@ -3869,7 +3844,7 @@ mod render_tests {
     #[test]
     fn the_chat_shows_new_messages_rewraps_on_resize_and_forgets_on_clear() {
         let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
-        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_on: false, attached: 0 });
         let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa";
         app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: long.into() });
         let wide = screen(&app, 160, 30);
@@ -3890,7 +3865,7 @@ mod render_tests {
     #[test]
     fn renders_a_table_in_the_chat_view() {
         let mut app = App::new(DashboardConfig::default(), mpsc::channel().0);
-        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_on: false, attached: 0 });
         app.msg(Msg::Chat { role: "user".into(), who: "you".into(), text: "print a table".into() });
         app.msg(Msg::Chat { role: "assistant".into(), who: "claude".into(), text: format!("Here's a table:\n\n{}\n\nDone.", super::tests::PLANETS) });
         let s = screen(&app, 120, 40);
@@ -3965,7 +3940,7 @@ mod render_tests {
     fn sending_echoes_and_holds_messages_while_the_agent_answers() {
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(DashboardConfig::default(), tx);
-        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_on: false, attached: 0 });
         let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
         for ch in "hi".chars() {
             app.key(key(KeyCode::Char(ch)));
@@ -3990,7 +3965,7 @@ mod render_tests {
     fn idle_chat() -> (App, Receiver<String>) {
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(DashboardConfig::default(), tx);
-        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_auto: false, attached: 0 });
+        app.msg(Msg::ChatInfo { agent: "claude".into(), kb_on: false, attached: 0 });
         (app, rx)
     }
 
@@ -4617,22 +4592,6 @@ mod render_tests {
         assert!(max > 3 && s == max, "{s} {max}");
         mouse(&mut app, MouseEventKind::ScrollUp, d.x, d.y);
         assert_eq!(scroll(&app).0, max - 3);
-    }
-
-    #[test]
-    fn the_finished_box_ignores_the_mouse() {
-        let mut app = populated();
-        frame(&app, 120, 30);
-        let r = rect_of(&app, Region::Agent(0));
-        let (tx, _rx) = mpsc::channel();
-        app.msg(Msg::Finish { outcome: "done".into(), ok: true, done: tx });
-        frame(&app, 120, 30);
-        assert!(app.regions.borrow().is_empty());
-        drag(&mut app, (r.x, r.y), (r.x + 5, r.y));
-        mouse(&mut app, MouseEventKind::ScrollUp, r.x, r.y);
-        assert!(matches!(app.overlay, Overlay::Finished { .. }));
-        assert!(app.copied.is_none() && app.selection.get().is_none() && app.agent_scroll == 0);
-        assert!(reversed(&frame(&app, 120, 30)).is_empty());
     }
 
     #[test]

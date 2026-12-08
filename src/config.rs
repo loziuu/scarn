@@ -165,11 +165,6 @@ pub struct KbConfig {
     /// The knowledge bases, by name. Empty: one raggamuffin at `url`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, KbSource>,
-    /// Set by the chat's `/kb on|off`: the chat searches with every message,
-    /// and every workflow step gets the retrieved text (or none does),
-    /// whatever the file says.
-    #[serde(skip)]
-    pub force: Option<bool>,
 }
 
 pub const DEFAULT_KB_URL: &str = "http://127.0.0.1:8080";
@@ -185,7 +180,6 @@ impl Default for KbConfig {
             steps: None,
             min_score: 0.0,
             sources: BTreeMap::new(),
-            force: None,
         }
     }
 }
@@ -559,6 +553,46 @@ pub fn init(dir: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The chat's `/kb on|off`: turns the knowledge base on or off for the
+/// project at `root`, in `<root>/.scarn/config.toml`, keeping the rest of
+/// the file as it is. Off writes `[kb] enabled = false`, which replaces the
+/// global `[kb]` (see `KnowledgeBases::from_config`). On removes that key,
+/// and the `[kb]` table too when nothing else is left in it, so a project
+/// that only had it switched off goes back to the global `[kb]`. Returns
+/// the file, or None when on had nothing to remove.
+pub fn set_project_kb(root: &Path, on: bool) -> Result<Option<PathBuf>> {
+    let path = root.join(".scarn/config.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    if on {
+        let Some(kb) = doc.get_mut("kb").and_then(|k| k.as_table_like_mut()) else { return Ok(None) };
+        if kb.remove("enabled").is_none() {
+            return Ok(None);
+        }
+        if kb.is_empty() {
+            doc.remove("kb");
+        } else if let Some(t) = doc["kb"].as_table_mut()
+            && t.iter().all(|(_, v)| v.is_table())
+        {
+            // Only `[kb.sources.*]` left: no bare `[kb]` header.
+            t.set_implicit(true);
+        }
+    } else {
+        let kb = doc.entry("kb").or_insert(toml_edit::table());
+        let Some(kb) = kb.as_table_like_mut() else { bail!("{}: `kb` isn't a table", path.display()) };
+        kb.insert("enabled", toml_edit::value(false));
+    }
+    let new = doc.to_string();
+    toml::from_str::<FileConfig>(&new).with_context(|| format!("{} would no longer parse", path.display()))?;
+    std::fs::create_dir_all(root.join(".scarn")).with_context(|| format!("creating {}", root.join(".scarn").display()))?;
+    std::fs::write(&path, new).with_context(|| format!("writing {}", path.display()))?;
+    Ok(Some(path))
+}
+
 #[cfg(not(test))]
 pub fn home() -> PathBuf {
     home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
@@ -580,7 +614,7 @@ pub fn home() -> PathBuf {
 
 /// The config of a chat session: read from the files once at startup, then
 /// shared by the chat and the workflows it starts. Changes made in the chat
-/// (`/agent`, `/kb on|off`) are written here; the chat reads it for every
+/// (`/agent`; `/kb on|off`, after writing the project file) are written here; the chat reads it for every
 /// message and a workflow before every step, so both see the same settings.
 #[derive(Clone)]
 pub struct Live(Arc<RwLock<Config>>);
@@ -920,6 +954,53 @@ mod tests {
         assert!(!cfg.ui.dashboard.show_cost);
         std::fs::write(&repo, "nope = 1\n").unwrap();
         assert!(format!("{:#}", Config::load_files(std::slice::from_ref(&repo)).unwrap_err()).contains(&repo.display().to_string()));
+    }
+
+    #[test]
+    fn a_project_kb_replaces_the_global_one_and_can_turn_it_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user.toml");
+        let repo = tmp.path().join("repo.toml");
+        std::fs::write(&user, "[kb]\ntop_k = 2\n[kb.sources.team]\nurl = \"http://team:8080\"\n").unwrap();
+        // No project [kb]: the global one applies.
+        let cfg = Config::load_files(&[user.clone(), repo.clone()]).unwrap();
+        assert!(crate::kb::KnowledgeBases::from_config(&cfg.kb).is_some());
+        // Project turns it off: the global sources aren't used at all.
+        std::fs::write(&repo, "[kb]\nenabled = false\n").unwrap();
+        let cfg = Config::load_files(&[user.clone(), repo.clone()]).unwrap();
+        assert!(crate::kb::KnowledgeBases::from_config(&cfg.kb).is_none());
+        assert!(!cfg.kb.sources.contains_key("team"));
+        // Project has its own sources: only those, none of the global ones.
+        std::fs::write(&repo, "[kb.sources.mine]\nurl = \"http://mine:8080\"\n").unwrap();
+        let cfg = Config::load_files(&[user, repo]).unwrap();
+        assert_eq!(cfg.kb.sources().into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(cfg.kb.top_k, 6);
+    }
+
+    #[test]
+    fn kb_off_and_on_edit_the_project_file_and_keep_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let file = root.join(".scarn/config.toml");
+        let user = root.join("user.toml");
+        std::fs::write(&user, "[kb.sources.team]\nurl = \"http://team:8080\"\n").unwrap();
+        let kb_on = || crate::kb::KnowledgeBases::from_config(&Config::load_files(&[user.clone(), file.clone()]).unwrap().kb).is_some();
+        // No project file: on has nothing to do, off creates it.
+        assert_eq!(set_project_kb(root, true).unwrap(), None);
+        assert!(!file.exists() && kb_on());
+        assert_eq!(set_project_kb(root, false).unwrap(), Some(file.clone()));
+        assert!(!kb_on());
+        // On again: the table it made goes, so the global [kb] applies.
+        set_project_kb(root, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "");
+        assert!(kb_on());
+        // An existing file keeps its comments and other keys.
+        std::fs::write(&file, "# mine\ndefault_agent = \"codex\"\n\n[kb]\ntop_k = 3 # few\n").unwrap();
+        set_project_kb(root, false).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("# mine") && text.contains("top_k = 3 # few") && text.contains("enabled = false"), "{text}");
+        set_project_kb(root, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\ndefault_agent = \"codex\"\n\n[kb]\ntop_k = 3 # few\n");
     }
 
     #[test]

@@ -9,7 +9,7 @@ scarn.
 This design makes `Ctrl-C` stop the running agent first: the chat's answer in chat mode,
 the workflow's step in workflow mode. Only when nothing is running does it open the quit
 dialog, as it does today. A stopped chat answer is dropped and the chat carries on; a
-stopped workflow pauses, and `/resume` or `scarn resume` re-runs the step.
+stopped workflow pauses, and `/resume` re-runs the step.
 
 It builds on the existing pause path (`ui::Paused`, `Outcome::Paused`, `docs/workflows.md`
 D4: only the user stops a workflow) and on the terminal rules in the profile (every exit

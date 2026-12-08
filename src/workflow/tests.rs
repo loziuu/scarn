@@ -109,7 +109,6 @@ impl Frontend for FakeUi {
     fn agent_line(&self, _: &str, _: &str) {}
     fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<crate::agent::Usage>) {}
     fn state(&self, _: &State) {}
-    fn finish(&self, _: &str, _: bool) {}
     fn chat_read(&self) -> Option<String> {
         None
     }
@@ -848,7 +847,8 @@ fn every_step_is_told_its_tools_and_read_only_steps_only_readonly_ones() {
     h.run();
     let p = h.prompt("implement").0;
     assert!(p.contains("## Tools scarn provides"), "{p}");
-    assert!(p.contains("- `scarn kb \"<query>\"`: the team's docs"), "{p}");
+    // `H` sets `[kb] enabled = false`: that turns the `kb` tool off too.
+    assert!(!p.contains("scarn kb"), "{p}");
     assert!(p.contains("- `scarn tools run db \"<sql>\"`: Query the dev database.") && p.contains("- `scarn tools run deploy`: Deploy to dev."), "{p}");
     for step in ["review:pass", "triage", "test:area"] {
         let (p, ro) = (h.prompt(step).0, h.script.readonly.lock().unwrap()[step]);
@@ -1285,21 +1285,15 @@ fn questions_the_final_check_left_open_are_settled_before_it_runs_again() {
 }
 
 #[test]
-fn chat_kb_switch_beats_the_step_settings() {
+fn a_steps_kb_setting_decides_whether_it_gets_the_retrieved_text() {
     let h = H::new();
     let agent = h.cfg().agents["fake"].clone();
     let mut st = h.state();
     st.context.push(crate::kb::Hit { label: "Cursor design".into(), text: "cursors are opaque".into(), ..Default::default() });
 
-    let e = h.engine(st.clone());
-    assert!(e.common_vars(true, &agent, false).unwrap()["kb"].contains("cursors are opaque"), "no switch: the step's setting holds");
+    let e = h.engine(st);
+    assert!(e.common_vars(true, &agent, false).unwrap()["kb"].contains("cursors are opaque"));
     assert!(e.common_vars(false, &agent, false).unwrap()["kb"].is_empty());
-
-    let mut cfg = h.cfg();
-    cfg.kb.force = Some(false);
-    assert!(h.engine_with(cfg.clone(), st.clone()).common_vars(true, &agent, false).unwrap()["kb"].is_empty(), "/kb off: no step gets it");
-    cfg.kb.force = Some(true);
-    assert!(h.engine_with(cfg, st).common_vars(false, &agent, false).unwrap()["kb"].contains("cursors are opaque"), "/kb on: every step gets it");
 }
 
 #[test]

@@ -138,13 +138,14 @@ pub struct Found {
 
 impl KnowledgeBases {
     /// The knowledge bases to use, `None` when `[kb] enabled = false` or no
-    /// source is enabled.
+    /// source is enabled. A project's `[kb]` replaces the global one whole,
+    /// so `enabled = false` there turns the knowledge base off for that
+    /// project: `scarn kb`, the `kb` tool and injected context alike.
     pub fn from_config(cfg: &KbConfig) -> Option<Self> {
         if cfg.enabled { Self::build(cfg) } else { None }
     }
 
-    /// Like `from_config`, ignoring `[kb] enabled` (`scarn kb` searches anyway).
-    pub fn build(cfg: &KbConfig) -> Option<Self> {
+    fn build(cfg: &KbConfig) -> Option<Self> {
         let sources: Vec<Source> = cfg
             .sources()
             .into_iter()

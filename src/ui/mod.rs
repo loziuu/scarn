@@ -28,7 +28,7 @@ pub const GREEN: &str = "\x1b[38;5;108m";
 pub const RED: &str = "\x1b[38;5;174m";
 pub const RESET: &str = "\x1b[0m";
 
-/// The user chose to stop here; `scarn resume` continues from the same step.
+/// The user chose to stop here; `/resume` continues from the same step.
 #[derive(Debug)]
 pub struct Paused;
 
@@ -67,15 +67,12 @@ pub trait Frontend: Send + Sync {
     fn agent_line(&self, label: &str, line: &str);
     fn agent_finished(&self, label: &str, secs: u64, ok: bool, usage: Option<Usage>);
     fn state(&self, st: &State);
-    /// The run is over (done, paused or failed): last words, then the
-    /// terminal is the user's again.
-    fn finish(&self, outcome: &str, ok: bool);
 
     /// The next thing the user types in the chat; None when they've left.
     fn chat_read(&self) -> Option<String>;
     /// `role`: assistant | system.
     fn chat_message(&self, role: &str, who: &str, text: &str);
-    fn chat_info(&self, agent: &str, kb_auto: bool, attached: usize, spent: &Usage);
+    fn chat_info(&self, agent: &str, kb_on: bool, attached: usize, spent: &Usage);
     /// Empties the chat window.
     fn chat_clear(&self);
     /// A workflow starts or ends inside a chat session.
@@ -258,17 +255,14 @@ fn spend(usage: Option<Usage>) -> String {
 pub fn state(st: &State) {
     fe().state(st)
 }
-pub fn finish(outcome: &str, ok: bool) {
-    fe().finish(outcome, ok)
-}
 pub fn chat_read() -> Option<String> {
     fe().chat_read()
 }
 pub fn chat_message(role: &str, who: &str, text: &str) {
     fe().chat_message(role, who, text)
 }
-pub fn chat_info(agent: &str, kb_auto: bool, attached: usize, spent: &Usage) {
-    fe().chat_info(agent, kb_auto, attached, spent)
+pub fn chat_info(agent: &str, kb_on: bool, attached: usize, spent: &Usage) {
+    fe().chat_info(agent, kb_on, attached, spent)
 }
 pub fn chat_clear() {
     fe().chat_clear()

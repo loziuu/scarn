@@ -25,7 +25,7 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use state::{Pos, State};
 use workflow::defs::{self, Layers};
-use ui::{BOLD, DIM, GREEN, RED, RESET};
+use ui::{BOLD, DIM, RED, RESET};
 
 #[derive(Parser)]
 #[command(
@@ -39,7 +39,7 @@ In the chat:
   /work            every workflow with its tokens and cost: resume, rename or delete one
   /list, /doctor   what `scarn list` and `scarn doctor` print
   /agent [name]    list the agents, or switch
-  /kb <query>      attach knowledge-base sources to the next message; /kb on|off for every message
+  /kb <query>      attach knowledge-base sources to the next message; /kb on|off for this project
   /compact [focus] the agent summarizes the conversation, the summary replaces it
   /clear           clear the window and forget the conversation
   /help, /quit (save, discard or stay)
@@ -56,7 +56,7 @@ struct Cli {
     /// Repository to work in (default: the current directory).
     #[arg(short = 'C', long, global = true)]
     dir: Option<PathBuf>,
-    /// Interface for run/resume: the full-screen dashboard, or simple line
+    /// Interface for the chat: the full-screen dashboard, or simple line
     /// output. Overrides `ui.mode` in the config (default: dashboard on a
     /// terminal, simple in pipes).
     #[arg(long, global = true, env = "SCARN_UI", value_enum)]
@@ -73,14 +73,6 @@ enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Start a new request.
-    Run {
-        /// What to build or fix.
-        #[arg(required = true, num_args = 1..)]
-        request: Vec<String>,
-    },
-    /// Continue unfinished work (asks which, if no slug is given).
-    Resume { slug: Option<String> },
     /// List this project's work.
     List,
     /// Abandon a piece of work: deletes its state and reports, keeps code changes.
@@ -179,11 +171,8 @@ fn real_main() -> Result<()> {
         Some(d) => d,
         None => std::env::current_dir()?,
     };
-    let ui_cfg = || -> Result<config::UiConfig> { Ok(Config::load(git::root(&cwd).ok().as_deref())?.ui) };
     match cli.cmd.unwrap_or(Cmd::Chat { agent: None }) {
         Cmd::Chat { agent } => chat_session(&cwd, cli.ui, agent),
-        Cmd::Run { request } => interactive(cli.ui, ui_cfg()?, || run(&cwd, request.join(" "))),
-        Cmd::Resume { slug } => interactive(cli.ui, ui_cfg()?, || resume(&cwd, slug)),
         Cmd::List => list(&cwd),
         Cmd::Drop { slug } => drop_work(&cwd, &slug),
         Cmd::Rename { slug, name } => rename_work(&cwd, &slug, &name.join(" ")),
@@ -212,54 +201,12 @@ fn real_main() -> Result<()> {
     }
 }
 
-/// Runs `f` in the chosen frontend and always hands the terminal back,
-/// whatever happens.
-fn interactive(
-    flag: Option<ui::Mode>,
-    cfg: config::UiConfig,
-    f: impl FnOnce() -> Result<Option<(workflow::Outcome, String)>>,
-) -> Result<()> {
-    ui::init(ui::resolve_mode(flag, &cfg), &cfg)?;
-    let r = f();
-    match &r {
-        Ok(Some((workflow::Outcome::Done, slug))) => ui::finish(
-            &format!("{GREEN}{BOLD}Done:{RESET} {slug}. Commit and open the PR when you're ready; scarn never commits."),
-            true,
-        ),
-        Ok(Some((workflow::Outcome::Paused, slug))) => {
-            ui::finish(&format!("Paused. Continue with: {BOLD}scarn resume {slug}{RESET}"), false)
-        }
-        Ok(None) => ui::finish("Nothing to do.", false),
-        // Ctrl-C at a question before the work had a state to save.
-        Err(e) if e.is::<ui::Paused>() => {
-            ui::finish("Stopped before the work started; nothing was saved.", false);
-            return Ok(());
-        }
-        Err(e) => ui::finish(&format!("{RED}Stopped:{RESET} {e:#}"), false),
-    }
-    r.map(|_| ()).map_err(|e| anyhow::anyhow!("{e:#}").context("scarn stopped"))
-}
-
-fn run(cwd: &Path, request: String) -> Result<Option<(workflow::Outcome, String)>> {
-    let cfg = Config::load(Some(&git::root(cwd)?))?;
-    let Some((cfg, st)) = prepare_new(cwd, cfg, request, String::new())? else { return Ok(None) };
-    let slug = st.slug.clone();
-    Ok(Some((workflow::Engine::new(cfg, st).run()?, slug)))
-}
-
-fn resume(cwd: &Path, slug: Option<String>) -> Result<Option<(workflow::Outcome, String)>> {
-    let cfg = Config::load(Some(&git::root(cwd)?))?;
-    let Some((cfg, st)) = prepare_resume(cwd, cfg, slug)? else { return Ok(None) };
-    let slug = st.slug.clone();
-    Ok(Some((workflow::Engine::new(cfg, st).run()?, slug)))
-}
-
 /// A new piece of work, ready for the engine; None if the user backed out.
 fn prepare_new(cwd: &Path, cfg: Config, request: String, chat_context: String) -> Result<Option<(Config, State)>> {
     let root = git::root(cwd)?;
     for s in State::list(&root).iter().filter(|s| !s.is_done()) {
         if s.request.eq_ignore_ascii_case(&request) {
-            bail!("this request is already open as `{}`: scarn resume {}", s.slug, s.slug);
+            bail!("this request is already open as `{}`: /resume {}", s.slug, s.slug);
         }
     }
 
@@ -427,14 +374,16 @@ fn drop_work(cwd: &std::path::Path, slug: &str) -> Result<()> {
 
 fn rename_work(cwd: &Path, slug: &str, name: &str) -> Result<()> {
     let new = State::rename(&git::root(cwd)?, slug, name)?;
-    println!("Renamed `{slug}` to `{new}`. Continue it with: {BOLD}scarn resume {new}{RESET}");
+    println!("Renamed `{slug}` to `{new}`. Continue it in the chat with: {BOLD}/resume {new}{RESET}");
     Ok(())
 }
 
 fn kb_search(cwd: &std::path::Path, query: &str, top_k: Option<usize>) -> Result<()> {
     let root = git::root(cwd).ok();
     let cfg = Config::load(root.as_deref())?;
-    let Some(kbs) = kb::KnowledgeBases::build(&cfg.kb) else { bail!("no knowledge base is enabled in [kb.sources]") };
+    let Some(kbs) = kb::KnowledgeBases::from_config(&cfg.kb) else {
+        bail!("no knowledge base is enabled here: [kb] enabled = false, or no [kb.sources] entry is enabled")
+    };
     let found = kbs.search(&[query.to_string()], top_k);
     for e in &found.failed {
         println!("{RED}unavailable{RESET} {e}");

@@ -209,6 +209,8 @@ impl Engine {
             }
             if let Some(l) = &self.live {
                 self.cfg = l.get();
+                // The chat's `/kb on|off` rewrites `[kb]`.
+                self.kb = KnowledgeBases::from_config(&self.cfg.kb);
             }
             let step = match (self.st.held, self.st.at) {
                 (Some(h), _) => self.limit_reached(h),
@@ -497,16 +499,9 @@ impl Engine {
 
     // ---------------------------------------------------------------- agents
 
-    /// A step's knowledge-base switch: the chat's `/kb on|off` beats what
-    /// the config and the workflow resolved.
-    fn kb_on(&self, configured: bool) -> bool {
-        self.cfg.kb.force.unwrap_or(configured)
-    }
-
     /// `readonly`: the run's, so a read-only step is told only about
     /// readonly tools (docs/tools.md TL8).
     fn common_vars(&self, kb: bool, agent: &AgentConfig, readonly: bool) -> Result<HashMap<String, String>> {
-        let kb = self.kb_on(kb);
         let st = &self.st;
         let mut v = HashMap::new();
         let mut put = |k: &str, val: String| {
@@ -997,7 +992,7 @@ impl Engine {
     }
 
     fn kb_fetch(&mut self, step: &str, on: bool) {
-        if !self.kb_on(on) {
+        if !on {
             return;
         }
         let Some(kb) = &self.kb else { return };

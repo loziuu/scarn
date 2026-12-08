@@ -183,10 +183,6 @@ impl Frontend for Simple {
 
     fn state(&self, _st: &State) {}
 
-    fn finish(&self, outcome: &str, _ok: bool) {
-        self.out(&format!("\n{outcome}"));
-    }
-
     fn chat_read(&self) -> Option<String> {
         let mut lines = vec![];
         loop {
@@ -219,7 +215,7 @@ impl Frontend for Simple {
         }
     }
 
-    fn chat_info(&self, _agent: &str, _kb_auto: bool, _attached: usize, _spent: &Usage) {}
+    fn chat_info(&self, _agent: &str, _kb_on: bool, _attached: usize, _spent: &Usage) {}
 
     fn chat_clear(&self) {
         use std::io::IsTerminal;

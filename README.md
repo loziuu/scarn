@@ -14,12 +14,10 @@ cargo install --path .
 scarn init                         # write the default config to ~/.config/scarn/config.toml
 scarn                              # chat; /run <request> starts the workflow from it
 scarn chat --agent codex           # chat with a specific agent
-scarn --ui simple run "…"          # line-by-line instead of the dashboard
+scarn --ui simple                  # line-by-line chat instead of the dashboard
 scarn doctor                       # git, config, agents on PATH, knowledge base
-scarn run "archived items should leave the default list"
-scarn resume [slug]                # continue after a pause or a crash
 scarn list | scarn drop <slug>     # list shows each work's cost and tokens
-scarn rename <slug> <new name>     # then: scarn resume <new-slug>
+scarn rename <slug> <new name>     # then, in the chat: /resume <new-slug>
 scarn kb "refund retry policy"     # what the harness would retrieve
 scarn mem "cursor pagination"      # this project's earlier chat turns, best match first
 scarn mem --chats | --chat <id> [--turns A-B] | --sql "<select>"   # list, read one, query read-only
@@ -42,7 +40,7 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 | `/doctor` | check git, config, agents, workflows and the knowledge base, as `scarn doctor` does |
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
 | `/kb <query>` | attach knowledge-base results to your next message |
-| `/kb on` / `/kb off` | search the knowledge base for every message (off by default) |
+| `/kb on` / `/kb off` | turn the knowledge base on or off for this project: writes `[kb] enabled` in `.scarn/config.toml`. On, agents can search it with `scarn kb`; off, they can't and no step gets retrieved text |
 | `/compact [focus]` | the agent summarizes the conversation and the summary replaces it, so every agent starts a new session from it. `focus` names what to keep most. The full conversation stays in `~/.scarn/scarn.db` |
 | `/clear` (or `/new`) | clear the window and forget the conversation. The next message starts fresh, in a new chat directory |
 | `/chats [n]` | this project's earlier chats, the latest first, `n` per page (10 by default, up to 100), with `Next page`/`Previous page`. Each shows when it was last used, how many messages it has and its first message. Pick one (Enter) to resume it: its messages come back (from the last `/compact` summary on), the next message is stored with it, in its folder, and agents with a `resume` setting pick up their own session. The chat you were in stays stored. While a workflow runs, the first page is printed and resuming waits until it's done or paused |
@@ -114,10 +112,10 @@ until the workflow ends.
   The workflow's questions and gates arrive as cards in the
   [workflow thread](#the-workflow-thread), in the bottom pane; nothing pops up. Keys: `Tab`/`←→` or `1`–`4` switch tabs, `f` moves focus (agent output →
   tabs → pipeline), `↑↓ PgUp PgDn` scroll, `End` follows the output again, and `q`
-  quits (it stops the running agent, and `scarn resume` re-runs the interrupted step).
+  quits (it stops the running agent, and `/resume` re-runs the interrupted step).
   `Ctrl-C` stops what's running first: the chat's answer or the workflow's step,
   whichever is in view, else the other one. A stopped answer is dropped and the chat
-  goes on; a stopped step pauses the workflow, and `/resume` or `scarn resume` runs it
+  goes on; a stopped step pauses the workflow, and `/resume` runs it
   again. Pressed again while stopping, or with nothing running, `Ctrl-C` leaves like
   `q` (or `/quit` in an idle chat). With the workflow waiting on you and nothing
   running, `Ctrl-C` pauses the work instead.
@@ -132,7 +130,7 @@ until the workflow ends.
   between the run's output and the prompt it was given (in the live view, `i` pins the
   live run). A step that starts meanwhile doesn't pull you away: `● review is
   running` shows on the pane's border. `Esc` or `End` goes back to live. Runs of this
-  session show from memory; after `scarn resume`, earlier runs are read back from the
+  session show from memory; after `/resume`, earlier runs are read back from the
   work dir (the saved stream, else the report). The Log tab is gone: the pipeline's
   history replaces it.
 
@@ -190,7 +188,7 @@ again.
   stops only that answer.
 
 The thread is saved as `thread.json` in the work's folder and shown again by
-`scarn resume`. Questions left open when scarn stopped are offered again, with what was
+`/resume`. Questions left open when scarn stopped are offered again, with what was
 said about them, before the step runs again. The simple interface asks the same
 questions as plain prompts, one at a time.
 

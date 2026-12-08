@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 
 use crate::agent::{self, Invocation, Usage};
-use crate::config::{AgentConfig, Live};
+use crate::config::{self, AgentConfig, Config, Live};
 use crate::db::{ChatRow, Db, NewTurn};
 use crate::kb::{self, Hit, KnowledgeBases};
 use crate::prompt;
@@ -58,7 +58,7 @@ pub struct Turn {
 pub struct ChatSession {
     root: PathBuf,
     /// Shared with the workflows the chat starts: the chat's agent is its
-    /// `chat` step, `/agent` and `/kb on|off` write to it.
+    /// `chat` step, `/agent` and `/kb` write to it.
     cfg: Live,
     /// The agent's own session, when it can resume one; per agent, so
     /// switching back and forth keeps each one's memory.
@@ -109,8 +109,9 @@ Commands
   /agent [name]      show the agents, or switch (the new one hears what it missed);
                      workflow steps without an agent of their own use it too
   /kb <query>        attach knowledge-base sources to your next message
-  /kb on | off       search the knowledge base with every message (off by default);
-                     also every step of the workflows you start (or none of them)
+  /kb on | off       turn the knowledge base on or off for this project: writes
+                     [kb] enabled in .scarn/config.toml. On, agents may search it
+                     (`scarn kb`); off, they can't and no step gets retrieved text
   /compact [focus]   have the agent summarize the conversation; the summary replaces
                      it (and the agents' sessions). `focus` says what to keep most
   /clear             clear the window and forget the conversation (also /new);
@@ -305,9 +306,9 @@ impl ChatSession {
         Some((name, a))
     }
 
-    /// Whether every message searches the knowledge base (`/kb on`).
-    fn kb_auto(&self) -> bool {
-        self.cfg.read().kb.force == Some(true)
+    /// Whether the knowledge base is on (`/kb on|off`, the config files).
+    fn kb_on(&self) -> bool {
+        self.kb.is_some()
     }
 
     /// The agent's `chat_args` for this conversation.
@@ -390,7 +391,7 @@ impl ChatSession {
     }
 
     fn info(&self) {
-        ui::chat_info(&self.agent(), self.kb_auto(), self.attached.len(), &self.cost);
+        ui::chat_info(&self.agent(), self.kb_on(),self.attached.len(), &self.cost);
     }
 
     fn system(&self, text: &str) {
@@ -691,17 +692,14 @@ impl ChatSession {
 
     fn kb_command(&mut self, arg: &str) {
         match arg {
-            "on" => {
-                self.cfg.update(|c| c.kb.force = Some(true));
-                self.system("Knowledge base: every message is searched and the hits go with it, and every step of the workflows you start gets it. `/kb off` to stop.");
-            }
-            "off" => {
-                self.cfg.update(|c| c.kb.force = Some(false));
-                self.system("Knowledge base: only on `/kb <query>`; the workflows you start get none.");
-            }
+            "on" | "off" => match self.kb_switch(arg == "on") {
+                Ok(msg) => self.system(&msg),
+                Err(e) => self.system(&format!("Knowledge base unchanged: {e:#}")),
+            },
             "" => self.system(&format!(
-                "Knowledge base is {}; {} sources attached to your next message.\n`/kb <query>` attaches, `/kb on|off` toggles.",
-                if self.kb_auto() { "on for every message" } else { "off" },
+                "Knowledge base is {} for this project; {} sources attached to your next message.\n\
+                 `/kb <query>` attaches, `/kb on|off` turns it on or off (in .scarn/config.toml).",
+                if self.kb_on() { "on: agents can search it with `scarn kb`" } else { "off" },
                 self.attached.len()
             )),
             q => match self.search(q) {
@@ -713,6 +711,29 @@ impl ChatSession {
                 Err(e) => self.system(&format!("Knowledge base unavailable: {e:#}")),
             },
         }
+    }
+
+    /// `/kb on|off`: writes the project's config file, then reloads `[kb]`
+    /// from the files, so the chat, its tools and the workflows it started
+    /// (from their next step) all follow it.
+    fn kb_switch(&mut self, on: bool) -> Result<String> {
+        let file = config::set_project_kb(&self.root, on)?;
+        let kb = Config::load(Some(&self.root))?.kb;
+        self.cfg.update(|c| c.kb = kb);
+        self.kb = KnowledgeBases::from_config(&self.cfg.read().kb);
+        let place = file.map(|f| format!(" ({})", f.strip_prefix(&self.root).unwrap_or(&f).display())).unwrap_or_default();
+        Ok(match (on, &self.kb) {
+            (false, _) => {
+                self.attached.clear();
+                format!("Knowledge base off for this project{place}: no `scarn kb`, no kb tool, no retrieved text in prompts. `/kb on` to turn it back on.")
+            }
+            (true, Some(k)) => format!("Knowledge base on for this project{place}: {} source(s).", k.len()),
+            (true, None) => format!(
+                "Nothing in this project turns it off any more{place}, but it's still off: `[kb] enabled = false` or no \
+                 enabled source in {}.",
+                config::config_dir().join("config.toml").display()
+            ),
+        })
     }
 
     /// Adds new hits to `attached`; returns how many.
@@ -812,11 +833,6 @@ impl ChatSession {
     }
 
     fn say(&mut self, message: &str, shared: &Shared) {
-        if self.kb_auto()
-            && let Err(e) = self.search(message)
-        {
-            self.system(&format!("Knowledge base unavailable: {e:#}"));
-        }
         let Some((name, cfg)) = self.agent_cfg() else { return };
         let work = shared.active();
         let session = self.sessions.get(&name).cloned();
@@ -1023,6 +1039,21 @@ mod tests {
     }
 
     #[test]
+    fn kb_off_and_on_write_the_project_config_and_follow_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = session();
+        s.root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(tmp.path().join(".scarn")).unwrap();
+        std::fs::write(tmp.path().join(".scarn/config.toml"), "[kb.sources.x]\nurl = \"http://x\"\n").unwrap();
+        s.kb_command("off");
+        assert!(std::fs::read_to_string(tmp.path().join(".scarn/config.toml")).unwrap().contains("enabled = false"));
+        assert!(!s.kb_on() && !s.cfg.read().kb.enabled);
+        s.kb_command("on");
+        assert!(s.kb_on() && s.cfg.read().kb.enabled);
+        assert_eq!(std::fs::read_to_string(tmp.path().join(".scarn/config.toml")).unwrap(), "[kb.sources.x]\nurl = \"http://x\"\n");
+    }
+
+    #[test]
     fn discard_deletes_only_a_chat_folder() {
         let mut s = session();
         let outside = std::env::temp_dir().join(format!("scarn-discard-{}", std::process::id()));
@@ -1205,7 +1236,6 @@ mod tests {
         fn agent_line(&self, _: &str, _: &str) {}
         fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<agent::Usage>) {}
         fn state(&self, _: &crate::state::State) {}
-        fn finish(&self, _: &str, _: bool) {}
         fn chat_read(&self) -> Option<String> {
             None
         }
@@ -1506,7 +1536,6 @@ mod tests {
         fn agent_line(&self, _: &str, _: &str) {}
         fn agent_finished(&self, _: &str, _: u64, _: bool, _: Option<agent::Usage>) {}
         fn state(&self, _: &crate::state::State) {}
-        fn finish(&self, _: &str, _: bool) {}
         fn chat_read(&self) -> Option<String> {
             None
         }

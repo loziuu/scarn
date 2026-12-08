@@ -63,7 +63,8 @@ capabilities = []   # add "browser" for firedrill
 # Settings shared by every knowledge base. Each one is a [kb.sources.<name>]; every
 # query goes to all enabled sources and the hits are merged, best first.
 [kb]
-enabled = true                     # false: no retrieval at all
+enabled = true                     # false: no retrieval at all, no `scarn kb`, no kb tool
+                                   # A project's .scarn/config.toml [kb] replaces this one whole.
 top_k = 6                          # hits per query, per source
 max_chars = 12000                  # retrieved text per prompt
 min_score = 0.0

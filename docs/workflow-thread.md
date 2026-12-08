@@ -14,7 +14,7 @@ step's questions at once, and nothing takes the focus. Anything typed in the thr
 a **read-only discussion agent** that can see the open cards and the step's report.
 `Alt-1..9`, or accepting the agent's proposal, settles a card. The step then gets the
 answer back with the discussion folded in. The thread is saved in the work dir and shown
-again by `scarn resume`.
+again by `/resume`.
 
 The quit confirm and the startup pickers stay modal. So do all other dialogs that aren't
 the engine's (the chat's). The simple UI doesn't change.
