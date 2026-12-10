@@ -6,6 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 
-use super::theme::{ACCENT, CHIP, ERR, INFO, INK, LINK, MUTED, OK, SOFT, WARN, c};
+use super::theme::{self, ACCENT, CHIP, ERR, INFO, INK, LINK, MUTED, OK, SOFT, WARN, c};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Tabs};
 use ratatui::Frame;
@@ -422,7 +423,7 @@ const GRACE: Duration = Duration::from_millis(400);
 
 enum Overlay {
     None,
-    Modal(Modal),
+    Modal(Box<Modal>),
     QuitConfirm,
 }
 
@@ -454,6 +455,9 @@ struct App {
     chat_mode: bool,
     /// The chat pane is open over the workflow view.
     chat_open: bool,
+    /// The chat view shows the Session pane on the left (`Ctrl-S` hides it
+    /// and the chat takes the whole width).
+    session_pane: bool,
     workflow_active: bool,
     chat: Vec<ChatEntry>,
     /// `chat` formatted for the last drawn width, one row list per entry.
@@ -461,12 +465,25 @@ struct App {
     /// ones; a new width or `/clear` starts it over.
     chat_rows: RefCell<ChatRows>,
     input: String,
+    /// Where the Message box's cursor is, in `char`s of `input` (not bytes,
+    /// so `ż` is one step; docs/chat-input.md CI2). Set with `input` through
+    /// `set_input`; keys clamp it before use.
+    cursor: usize,
+    /// The column a run of `↑`/`↓` started at, so passing a short row
+    /// doesn't lose it (CI4). Any other key clears it.
+    goal: Option<usize>,
+    /// The Message box's first shown row: it moves only as far as needed to
+    /// keep the cursor's row in view (CI9). Set by `draw_chat`.
+    input_top: Cell<usize>,
+    /// The width the Message box's text was last wrapped at, so `↑`/`↓`
+    /// walk the rows drawn (CI3). 0 before the first draw: no wrapping.
+    input_w: Cell<usize>,
     /// Prompts sent from the Message box this session, oldest first: `↑`/`↓`
     /// walk them. Kept here, not derived from `chat`, so `/clear` keeps them.
     sent: Vec<String>,
-    /// While walking `sent`: the index shown and the draft typed before the
-    /// first `↑`. Any edit ends the walk.
-    recall: Option<(usize, String)>,
+    /// While walking `sent`: the index shown, and the draft typed before the
+    /// first `↑` with its cursor. Any edit ends the walk.
+    recall: Option<(usize, String, usize)>,
     chat_scroll: usize,
     chat_agent: String,
     kb_on: bool,
@@ -536,8 +553,9 @@ struct App {
 
 impl App {
     fn new(cfg: DashboardConfig, chat_tx: Sender<String>) -> App {
+        theme::set(cfg.theme);
         // Validated when the config was loaded.
-        let accent = c(cfg.accent.parse().unwrap_or(ACCENT));
+        let accent = cfg.accent.as_deref().and_then(|a| a.parse::<Color>().ok()).map_or(c(ACCENT), c);
         let tab = cfg.default_tab.index();
         App {
             cfg,
@@ -545,10 +563,15 @@ impl App {
             view: View::Workflow,
             chat_mode: false,
             chat_open: false,
+            session_pane: true,
             workflow_active: false,
             chat: vec![],
             chat_rows: RefCell::default(),
             input: String::new(),
+            cursor: 0,
+            goal: None,
+            input_top: Cell::new(0),
+            input_w: Cell::new(0),
             sent: vec![],
             recall: None,
             chat_scroll: 0,
@@ -716,7 +739,7 @@ impl App {
                 if self.workflow_active || !self.chat_mode {
                     self.view = View::Workflow;
                 }
-                self.overlay = Overlay::Modal(Modal::new(req, reply));
+                self.overlay = Overlay::Modal(Box::new(Modal::new(req, reply)));
             }
             Msg::Chat { role, who, text } => {
                 let at = chrono::Local::now().format("%H:%M").to_string();
@@ -914,6 +937,11 @@ impl App {
 
     fn chat_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // A stale cursor never points past the end.
+        self.cursor = self.cursor.min(self.input.chars().count());
+        if !matches!(k.code, KeyCode::Up | KeyCode::Down) {
+            self.goal = None;
+        }
         match k.code {
             KeyCode::Char('w') if ctrl => {
                 if self.chat_open {
@@ -923,10 +951,8 @@ impl App {
                 }
             }
             KeyCode::Esc if self.chat_open => self.chat_open = false,
-            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.recall = None;
-                self.input.push('\n');
-            }
+            KeyCode::Char('s') if ctrl && self.view == View::Chat && !self.chat_open => self.session_pane = !self.session_pane,
+            KeyCode::Enter if k.modifiers.contains(KeyModifiers::SHIFT) => self.insert('\n'),
             KeyCode::Enter => {
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
@@ -946,22 +972,18 @@ impl App {
                 }
                 self.recall = None;
                 self.msg(Msg::Chat { role: "user".into(), who: "you".into(), text });
-                self.input.clear();
+                self.set_input(String::new(), 0);
             }
-            KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.recall = None;
-                pop_word(&mut self.input);
-            }
-            KeyCode::Backspace => {
-                self.recall = None;
-                self.input.pop();
-            }
-            KeyCode::Char(c) if !ctrl => {
-                self.recall = None;
-                self.input.push(c);
-            }
-            KeyCode::Up => self.walk(true),
-            KeyCode::Down => self.walk(false),
+            KeyCode::Backspace if ctrl => self.delete(word_left(&self.input, self.cursor), self.cursor),
+            KeyCode::Backspace => self.delete(self.cursor.saturating_sub(1), self.cursor),
+            KeyCode::Delete => self.delete(self.cursor, self.cursor + 1),
+            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Left if ctrl => self.cursor = word_left(&self.input, self.cursor),
+            KeyCode::Right if ctrl => self.cursor = word_right(&self.input, self.cursor),
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.chars().count()),
+            KeyCode::Up => self.line(true),
+            KeyCode::Down => self.line(false),
             KeyCode::PageUp => self.chat_scroll += 15,
             KeyCode::PageDown => self.chat_scroll = self.chat_scroll.saturating_sub(15),
             KeyCode::End => self.chat_scroll = 0,
@@ -972,17 +994,73 @@ impl App {
     /// `↑`/`↓` in the Message box, the way a shell does: `↑` saves what was
     /// typed as the draft and steps back through the sent prompts, `↓` steps
     /// forward and, past the newest, gives the draft back.
+    ///
+    /// The cursor lands where the same key can go on walking (CI6): after `↑`
+    /// at the end of the prompt's first row, after `↓` at the end of the
+    /// text, and the draft comes back with the cursor it had.
     fn walk(&mut self, up: bool) {
-        let (i, draft) = match (self.recall.take(), up) {
+        let (i, draft, at) = match (self.recall.take(), up) {
             (None, true) if self.sent.is_empty() => return,
-            (None, true) => (self.sent.len() - 1, std::mem::take(&mut self.input)),
-            (Some((i, draft)), true) => (i.saturating_sub(1), draft),
-            (Some((i, draft)), false) if i + 1 < self.sent.len() => (i + 1, draft),
-            (Some((_, draft)), false) => return self.input = draft,
+            (None, true) => (self.sent.len() - 1, std::mem::take(&mut self.input), self.cursor),
+            (Some((i, draft, at)), true) => (i.saturating_sub(1), draft, at),
+            (Some((i, draft, at)), false) if i + 1 < self.sent.len() => (i + 1, draft, at),
+            (Some((_, draft, at)), false) => return self.set_input(draft, at),
             (None, false) => return,
         };
-        self.input = self.sent[i].clone();
-        self.recall = Some((i, draft));
+        let text = self.sent[i].clone();
+        let cursor = if up {
+            let rows = input_rows(&text, self.input_w.get());
+            rows.get(1).map_or(text.chars().count(), |r| r.start - 1)
+        } else {
+            text.chars().count()
+        };
+        self.set_input(text, cursor);
+        self.recall = Some((i, draft, at));
+    }
+
+    /// Puts `text` in the Message box with the cursor at `cursor` (clamped
+    /// to the text). Leaves `recall` to the caller.
+    fn set_input(&mut self, text: impl Into<String>, cursor: usize) {
+        self.input = text.into();
+        self.cursor = cursor.min(self.input.chars().count());
+        self.goal = None;
+    }
+
+    /// Types `c` at the cursor. An edit ends a history walk.
+    fn insert(&mut self, c: char) {
+        self.recall = None;
+        self.input.insert(char_byte(&self.input, self.cursor), c);
+        self.cursor += 1;
+    }
+
+    /// Deletes the chars `from..to` (clamped to the text) and leaves the
+    /// cursor at `from`. An edit ends a history walk, even one that deletes
+    /// nothing, as Backspace on an empty box always did.
+    fn delete(&mut self, from: usize, to: usize) {
+        self.recall = None;
+        let to = to.min(self.input.chars().count());
+        if from < to {
+            let (a, b) = (char_byte(&self.input, from), char_byte(&self.input, to));
+            self.input.replace_range(a..b, "");
+            self.cursor = from;
+        }
+    }
+
+    /// `↑`/`↓`: one drawn row up or down at the same column (kept across a
+    /// run of them), or on the first / last row, a step through the sent
+    /// prompts (CI3–CI5).
+    fn line(&mut self, up: bool) {
+        let rows = input_rows(&self.input, self.input_w.get());
+        let n = self.input.chars().count();
+        let r = row_of(&rows, self.cursor);
+        if (up && r == 0) || (!up && r + 1 == rows.len()) {
+            self.goal = None;
+            return self.walk(up);
+        }
+        let col = *self.goal.get_or_insert(self.cursor - rows[r].start);
+        let t = if up { r - 1 } else { r + 1 };
+        let last = rows.get(t + 1).map_or(n, |next| next.start - 1);
+        self.cursor = (rows[t].start + col).min(last);
     }
 
     fn browse_key(&mut self, k: KeyEvent) {
@@ -1134,7 +1212,7 @@ impl App {
             KeyCode::Enter => self.thread_enter(),
             KeyCode::Tab => self.next_card(true),
             KeyCode::BackTab => self.next_card(false),
-            KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => pop_word(&mut self.thread_draft),
+            KeyCode::Backspace if ctrl => pop_word(&mut self.thread_draft),
             KeyCode::Backspace => {
                 self.thread_draft.pop();
             }
@@ -1528,6 +1606,7 @@ impl App {
     fn draw(&self, f: &mut Frame) {
         self.regions.borrow_mut().clear();
         let full = f.area();
+        f.buffer_mut().set_style(full, theme::base());
         if full.width < 60 || full.height < 15 {
             // Too small for the panes: say so, but keep any dialog answerable.
             f.render_widget(Paragraph::new("scarn: enlarge the terminal (60×15)".fg(c(MUTED))), full);
@@ -1540,7 +1619,9 @@ impl App {
         let [header, body, footer] = Layout::vertical([Constraint::Length(2), Constraint::Min(8), Constraint::Length(1)]).areas(f.area());
         self.draw_header(f, header);
         let [side, main] = Layout::horizontal([Constraint::Length(self.cfg.sidebar_width), Constraint::Min(30)]).areas(body);
-        if self.view == View::Chat {
+        if self.view == View::Chat && !self.session_pane {
+            self.draw_chat(f, body, false);
+        } else if self.view == View::Chat {
             self.draw_session(f, side);
             self.draw_chat(f, main, false);
         } else {
@@ -1988,10 +2069,10 @@ impl App {
             },
             Overlay::Modal(_) => &[("↑↓", "select"), ("1-9", "pick"), ("Enter", "confirm"), ("PgUp/PgDn", "scroll text"), ("Ctrl-C", "pause")],
             _ if self.view == View::Chat && self.st.is_some() => {
-                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-W", "workflow"), ("Ctrl-C", "stop/quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-S", "session pane"), ("Ctrl-W", "workflow"), ("Ctrl-C", "stop/quit")]
             }
             _ if self.view == View::Chat => {
-                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("/help", "commands"), ("Ctrl-C", "stop/quit")]
+                &[("Enter", "send"), ("Shift-Enter", "new line"), ("↑↓", "history"), ("PgUp PgDn", "scroll"), ("Ctrl-S", "session pane"), ("/help", "commands"), ("Ctrl-C", "stop/quit")]
             }
             _ if self.chat_open => &[("Enter", "send"), ("Esc", "close chat"), ("Ctrl-W", "chat view"), ("↑↓", "history"), ("PgUp PgDn", "scroll")],
             _ if self.chat_mode => {
@@ -2243,12 +2324,11 @@ impl App {
     /// workflow view.
     fn draw_chat(&self, f: &mut Frame, area: Rect, pane: bool) {
         let busy = self.chat_busy();
-        let input_w = area.width.saturating_sub(6) as usize;
-        let mut input_lines: Vec<String> = format!("{}{CURSOR}", self.input).split('\n').flat_map(|l| wrap(l, input_w)).collect();
-        let max_input = if pane { 3 } else { 6 };
-        if input_lines.len() > max_input {
-            input_lines.drain(..input_lines.len() - max_input);
-        }
+        // One column less than the text could use, so the `█` after a full
+        // row still fits (CI8).
+        let input_w = (area.width.saturating_sub(6) as usize).saturating_sub(1).max(1);
+        self.input_w.set(input_w);
+        let input_lines = self.input_lines(input_w, if pane { 3 } else { 6 });
         let [conv, input] = Layout::vertical([Constraint::Min(3), Constraint::Length(input_lines.len() as u16 + 2)]).areas(area);
 
         let title = if pane { format!(" Chat · {} (read-only while the workflow runs) ", self.chat_agent) } else { " Chat ".to_string() };
@@ -2272,7 +2352,9 @@ impl App {
         let shown = tail_range(total, height, self.chat_scroll);
         let top = shown.start;
         let rows = cache.entries.iter().flatten().chain(&live).skip(shown.start).take(shown.len()).cloned().collect::<Vec<_>>();
-        f.render_widget(Paragraph::new(rows), inner);
+        // A short conversation sits on the input box, not under the title.
+        let pad = height.saturating_sub(rows.len()) as u16;
+        f.render_widget(Paragraph::new(rows), Rect { y: inner.y + pad, height: inner.height - pad, ..inner });
         scrollbar(f, border_column(conv, inner), total, top, self.accent, true);
 
         let hint = match busy {
@@ -2285,7 +2367,47 @@ impl App {
             .title(" Message ")
             .title(Line::from(hint).right_aligned().fg(c(MUTED)))
             .padding(Padding::horizontal(1));
-        f.render_widget(Paragraph::new(input_lines.join("\n")).block(block), input);
+        f.render_widget(Paragraph::new(input_lines).block(block), input);
+    }
+
+    /// The Message box's shown rows at `width`, at most `max`: the cursor's
+    /// char drawn reversed, or a `█` after the row's text when the cursor is
+    /// at its end, so with the cursor at the end it looks as it always did.
+    /// The shown rows follow the cursor (CI9).
+    fn input_lines(&self, width: usize, max: usize) -> Vec<Line<'static>> {
+        let chars: Vec<char> = self.input.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let rows = input_rows(&self.input, width);
+        let at = row_of(&rows, cursor);
+        let mut top = self.input_top.get().min(rows.len().saturating_sub(max));
+        if at < top {
+            top = at;
+        } else if at >= top + max {
+            top = at + 1 - max;
+        }
+        self.input_top.set(top);
+        let text = |r: Range<usize>| chars[r].iter().collect::<String>();
+        rows.iter()
+            .enumerate()
+            .skip(top)
+            .take(max)
+            .map(|(i, r)| {
+                if i != at {
+                    return Line::from(text(r.clone()));
+                }
+                if cursor < r.end {
+                    let under = Span::from(chars[cursor].to_string()).reversed();
+                    return Line::from(vec![Span::from(text(r.start..cursor)), under, Span::from(text(cursor + 1..r.end))]);
+                }
+                // At the end of the row: past the text, before a `\n` or on
+                // the space the row breaks at.
+                let end = match chars.get(cursor) {
+                    Some(&c) if c != '\n' => Span::from(c.to_string()).reversed(),
+                    _ => Span::from(CURSOR),
+                };
+                Line::from(vec![Span::from(text(r.clone())), end])
+            })
+            .collect()
     }
 }
 
@@ -2601,12 +2723,113 @@ fn styled_line(mut spans: Vec<Span<'static>>, cells: &[(char, Style)]) -> Line<'
     Line::from(spans)
 }
 
-/// `Shift-Backspace`: drops the whitespace at the end, then the word before
+/// `Ctrl-Backspace`: drops the whitespace at the end, then the word before
 /// it, like a shell's Ctrl-W. A newline counts as whitespace, so
 /// "one\ntwo" goes to "one\n", then "".
 fn pop_word(s: &mut String) {
     let word = s.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
     s.truncate(word);
+}
+
+/// The byte offset of char `i` of `s`, or its length past the end. Through
+/// `char_indices`, so a slice never lands inside `ż`.
+fn char_byte(s: &str, i: usize) -> usize {
+    s.char_indices().nth(i).map_or(s.len(), |(b, _)| b)
+}
+
+/// `Ctrl-←` from char `at`: back over whitespace, then over the word, with
+/// `pop_word`'s rule. With `at` at the end, `pop_word` keeps exactly this.
+fn word_left(s: &str, at: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = at.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+/// `Ctrl-→` from char `at`: over the rest of the word, then the whitespace
+/// after it: the start of the next word, or the end of the text.
+fn word_right(s: &str, at: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = at.min(chars.len());
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// The Message box's rows at `width` columns, each the range of chars it
+/// shows (docs/chat-input.md CI8). Drawing and `↑`/`↓` both use it, so the
+/// arrows walk what you see. The chars between one row's end and the next
+/// row's start (the space a row breaks at, a `\n`) aren't drawn and belong
+/// to the upper row, so every position, the end of the text too, is on
+/// exactly one row. Words wrap as in `wrap`, except that spaces at the
+/// start of a line are shown (`wrap` drops them, and the cursor must be
+/// able to sit on them). `width == 0`: no wrapping, only `\n` ends a row.
+fn input_rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut rows = vec![];
+    let mut line_start = 0;
+    loop {
+        let line_end = chars[line_start..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| line_start + p);
+        if width == 0 {
+            rows.push(line_start..line_end);
+        } else {
+            wrap_rows(&chars[line_start..line_end], line_start, width, &mut rows);
+        }
+        if line_end == chars.len() {
+            return rows;
+        }
+        line_start = line_end + 1;
+    }
+}
+
+/// `wrap_styled`'s greedy wrap of one line, as ranges of char indices
+/// offset by `base`; see `input_rows`.
+fn wrap_rows(line: &[char], base: usize, width: usize, rows: &mut Vec<Range<usize>>) {
+    // The row being filled: its first char and how many it shows. `fresh`
+    // until the line's first break: leading spaces are shown there.
+    let (mut start, mut len, mut fresh) = (base, 0, true);
+    let mut at = 0;
+    for (k, word) in line.split(|&c| c == ' ').enumerate() {
+        let w_start = base + at;
+        at += word.len() + 1;
+        if len > 0 && len + 1 + word.len() > width {
+            rows.push(start..start + len);
+            (len, fresh) = (0, false);
+        } else if k > 0 && (len > 0 || fresh) {
+            // The space before the word; contiguous with the row.
+            len += 1;
+        }
+        if len == 0 {
+            start = w_start;
+        }
+        if word.len() > width {
+            for i in 0..word.len() {
+                if len == width {
+                    rows.push(start..start + len);
+                    (start, len, fresh) = (w_start + i, 0, false);
+                }
+                len += 1;
+            }
+        } else {
+            len += word.len();
+        }
+    }
+    rows.push(start..start + len);
+}
+
+/// The row of `rows` that char position `at` is on: the last one starting
+/// at or before it.
+fn row_of(rows: &[Range<usize>], at: usize) -> usize {
+    rows.iter().rposition(|r| r.start <= at).unwrap_or(0)
 }
 
 // -------------------------------------------------------------------- modals
@@ -2651,7 +2874,7 @@ impl Modal {
             match k.code {
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(Reply::Text(buf.trim().to_string())),
                 KeyCode::Char(c) => buf.push(c),
-                KeyCode::Backspace if k.modifiers.contains(KeyModifiers::SHIFT) => pop_word(buf),
+                KeyCode::Backspace if k.modifiers.contains(KeyModifiers::CONTROL) => pop_word(buf),
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -2729,6 +2952,7 @@ impl Modal {
         let height = (fixed + body_h).min(max_h) as u16;
         let rect = centered(area, width, height);
         f.render_widget(Clear, rect);
+        f.buffer_mut().set_style(rect, theme::surface());
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(color))
@@ -2980,6 +3204,7 @@ fn draw_box(f: &mut Frame, title: &str, color: Color, lines: Vec<Line>) {
     let h = lines.len() as u16 + 2;
     let rect = centered(f.area(), w, h);
     f.render_widget(Clear, rect);
+    f.buffer_mut().set_style(rect, theme::surface());
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(color)).title(title.to_string().bold().fg(color));
     f.render_widget(Paragraph::new(Text::from(lines)).block(block).centered(), rect);
 }
@@ -3096,6 +3321,55 @@ fn tail_range(len: usize, height: usize, back: usize) -> std::ops::Range<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text each row of `input_rows` shows.
+    fn shown(text: &str, width: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        input_rows(text, width).into_iter().map(|r| chars[r].iter().collect()).collect()
+    }
+
+    #[test]
+    fn input_rows_wrap_like_wrap_and_cover_every_position() {
+        assert_eq!(input_rows("one two\nthree", 0), vec![0..7, 8..13], "width 0: only \\n ends a row");
+        assert_eq!(input_rows("aaaa bbbb cc", 6), vec![0..4, 5..9, 10..12], "the break spaces aren't shown");
+        assert_eq!(input_rows("", 6), vec![0..0]);
+        assert_eq!(input_rows("a\n", 6), vec![0..1, 2..2]);
+        assert_eq!(shown("  indented", 20), vec!["  indented"], "leading spaces are shown, unlike wrap");
+        let texts = ["aa bb cc", "abcdefgh", "a  b   c    d", "zażółć gęślą jaźń", "fix the bug in foo.bar", "x abcdefghijkl y", "trailing  ", "one\ntwo three\n\nfour", ""];
+        for text in texts {
+            let n = text.chars().count();
+            for width in 1..14 {
+                let want: Vec<String> = text.split('\n').flat_map(|l| wrap(l, width)).collect();
+                assert_eq!(shown(text, width), want, "{text:?} at {width}");
+                let rows = input_rows(text, width);
+                assert_eq!(rows[0].start, 0, "{text:?} at {width}");
+                assert!(rows.windows(2).all(|p| p[0].end <= p[1].start && p[0].start < p[1].start), "{text:?} at {width}: {rows:?}");
+                assert!(rows.last().unwrap().end <= n);
+                for at in 0..=n {
+                    let r = row_of(&rows, at);
+                    assert!(rows[r].start <= at && rows.get(r + 1).is_none_or(|next| at < next.start), "{text:?} at {width}: {at} on row {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn word_jumps_split_on_whitespace_like_pop_word() {
+        let s = "one two\nthree";
+        assert_eq!([13, 8, 4, 0].map(|at| word_left(s, at)), [8, 4, 0, 0]);
+        assert_eq!([0, 4, 8, 13].map(|at| word_right(s, at)), [4, 8, 13, 13]);
+        assert_eq!(word_left("foo.bar  baz", 9), 0, "foo.bar is one word");
+        assert_eq!(word_left("in the mid", 5), 3, "from inside a word: its start");
+        for text in ["fix the bug", "fix the  ", "one\ntwo", "zażółć gęślą", ""] {
+            let mut popped = text.to_string();
+            pop_word(&mut popped);
+            let n = text.chars().count();
+            assert_eq!(text.chars().take(word_left(text, n)).collect::<String>(), popped, "{text:?}");
+        }
+        assert_eq!(char_byte("zażółć", 3), 4);
+        assert_eq!(char_byte("zażółć", 6), "zażółć".len());
+        assert_eq!(char_byte("zażółć", 60), "zażółć".len());
+    }
 
     #[test]
     fn wraps_words_and_long_tokens() {
@@ -3788,7 +4062,7 @@ mod render_tests {
             show_cost: false,
             default_tab: crate::config::TabName::Decisions,
             tool_calls: ToolCalls::Errors,
-            accent: "#ff8800".into(),
+            accent: Some("#ff8800".into()),
             ..Default::default()
         };
         let mut app = App::new(cfg, mpsc::channel().0);
@@ -3956,7 +4230,7 @@ mod render_tests {
         assert!(rx.try_recv().is_err(), "held while claude answers");
         assert_eq!(app.input, "more", "kept for later");
         // Commands still go through.
-        app.input = "/kb on".into();
+        app.set_input("/kb on", 6);
         app.key(key(KeyCode::Enter));
         assert_eq!(rx.try_recv().unwrap(), "/kb on");
     }
@@ -4030,7 +4304,7 @@ mod render_tests {
         app.key(enter);
         assert!(rx.try_recv().is_err(), "blank input was sent");
         assert!(app.chat.is_empty());
-        app.input.clear();
+        app.set_input("", 0);
         type_in(&mut app, "hi");
         app.key(enter);
         assert_eq!(rx.try_recv().unwrap(), "hi");
@@ -4259,6 +4533,153 @@ mod render_tests {
         assert!(!s.contains(concat!("Alt", "-Enter")), "{s}");
     }
 
+    const CTRL_S: KeyEvent = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    /// The column the ` Chat ` block's top-left corner is drawn at.
+    fn chat_left(app: &App, w: u16, h: u16) -> usize {
+        let s = screen(app, w, h);
+        let row: Vec<char> = s.lines().find(|l| l.contains(" Chat ")).unwrap_or_else(|| panic!("no Chat block\n{s}")).chars().collect();
+        let title = (0..row.len()).find(|&i| row[i..].starts_with(&[' ', 'C', 'h', 'a', 't', ' '])).unwrap();
+        row[..title].iter().rposition(|&c| c == '╭').unwrap()
+    }
+
+    #[test]
+    fn ctrl_s_hides_and_shows_the_session_pane() {
+        let (mut app, rx) = idle_chat();
+        let start = screen(&app, 140, 30);
+        assert!(start.contains(" Session "), "the pane shows by default\n{start}");
+        app.set_input("draft", 2);
+        app.key(CTRL_S);
+        let s = screen(&app, 140, 30);
+        assert!(!s.contains(" Session "), "hidden\n{s}");
+        assert_eq!(chat_left(&app, 140, 30), 0, "the chat starts at the left edge\n{s}");
+        assert_eq!((app.input.as_str(), app.cursor), ("draft", 2), "nothing typed");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        app.set_input("", 0);
+        app.key(CTRL_S);
+        assert_eq!(screen(&app, 140, 30), start, "shown again as at start");
+    }
+
+    #[test]
+    fn a_hidden_session_pane_gives_the_chat_the_whole_width() {
+        let (mut app, rx) = idle_chat();
+        screen(&app, 100, 30);
+        let with_pane = app.input_w.get();
+        app.key(CTRL_S);
+        screen(&app, 100, 30);
+        // The body spans the whole terminal: `draw_chat`'s width rule over 100 columns.
+        assert_eq!(app.input_w.get(), (100 - 6) - 1);
+        assert!(app.input_w.get() > with_pane);
+        let text = "word ".repeat(60);
+        type_in(&mut app, &text);
+        assert_eq!(app.input, text);
+        let s = screen(&app, 100, 30);
+        let rows = input_rows(&app.input, app.input_w.get());
+        assert!(rows.len() >= 3, "wraps at {}: {rows:?}", app.input_w.get());
+        assert!(rows.iter().all(|r| r.end - r.start <= app.input_w.get()), "{rows:?}");
+        assert!(s.contains("word word"), "{s}");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+    }
+
+    #[test]
+    fn ctrl_s_in_a_multiline_dialog_submits_and_keeps_the_pane() {
+        let (mut app, _rx) = idle_chat();
+        let (tx, rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Multiline { prompt: "Describe the work".into() }, tx));
+        let Overlay::Modal(m) = &mut app.overlay else { panic!("no dialog") };
+        m.opened -= GRACE;
+        type_in(&mut app, "one");
+        app.key(CTRL_S);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Text(t)) if t == "one"));
+        assert!(app.session_pane, "not toggled");
+        assert!(screen(&app, 140, 30).contains(" Session "));
+    }
+
+    #[test]
+    fn ctrl_s_leaves_the_workflow_view_alone() {
+        let (mut app, rx) = chat_and_workflow();
+        assert_eq!(app.view, View::Workflow);
+        let before = screen(&app, 200, 30);
+        app.key(CTRL_S);
+        let s = screen(&app, 200, 30);
+        assert!(s.contains(" Pipeline "), "{s}");
+        assert_eq!(s, before);
+        // The chat pane over it.
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.chat_open);
+        let before = screen(&app, 200, 30);
+        app.key(CTRL_S);
+        let s = screen(&app, 200, 30);
+        assert!(s.contains(" Pipeline "), "{s}");
+        assert_eq!(s, before);
+        assert!(app.input.is_empty() && rx.try_recv().is_err(), "nothing typed or sent");
+    }
+
+    #[test]
+    fn the_chat_footer_names_ctrl_s() {
+        let (app, _rx) = idle_chat();
+        let s = screen(&app, 160, 30);
+        assert!(s.contains("Ctrl-S  session pane"), "{s}");
+        let (mut app, _rx) = idle_chat();
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        assert_eq!(app.view, View::Chat);
+        let s = screen(&app, 160, 30);
+        assert!(s.contains("Ctrl-S  session pane") && s.contains("Ctrl-W  workflow"), "{s}");
+    }
+
+    #[test]
+    fn ctrl_s_hides_the_pane_in_the_chat_view_of_a_workflow_and_the_workflow_view_keeps_its_sidebar() {
+        // The chat view while a workflow has state (the Ctrl-W footer).
+        let (mut app, rx) = idle_chat();
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        assert_eq!(app.view, View::Chat);
+        assert!(screen(&app, 140, 30).contains(" Session "));
+        app.key(CTRL_S);
+        let s = screen(&app, 140, 30);
+        assert!(!s.contains(" Session "), "hidden\n{s}");
+        assert_eq!(chat_left(&app, 140, 30), 0, "{s}");
+        // Hidden in the chat view doesn't leak into the workflow view.
+        app.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.view, View::Workflow);
+        let s = screen(&app, 200, 30);
+        assert!(s.contains(" Pipeline "), "{s}");
+        assert!(app.input.is_empty() && rx.try_recv().is_err(), "nothing typed or sent");
+    }
+
+    #[test]
+    fn ctrl_s_in_a_multiline_dialog_keeps_a_hidden_pane_hidden() {
+        let (mut app, _rx) = idle_chat();
+        app.key(CTRL_S);
+        assert!(!app.session_pane);
+        let (tx, rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Multiline { prompt: "Describe the work".into() }, tx));
+        let Overlay::Modal(m) = &mut app.overlay else { panic!("no dialog") };
+        m.opened -= GRACE;
+        type_in(&mut app, "one");
+        app.key(CTRL_S);
+        assert!(matches!(rx.try_recv(), Ok(Reply::Text(t)) if t == "one"));
+        assert!(!app.session_pane, "not toggled");
+        let s = screen(&app, 140, 30);
+        assert!(!s.contains(" Session "), "{s}");
+        assert!(app.input.is_empty(), "the dialog's text didn't reach the Message box");
+    }
+
+    #[test]
+    fn ctrl_s_during_a_history_walk_keeps_the_walk() {
+        let (mut app, rx) = idle_chat();
+        send(&mut app, "old prompt");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("old prompt"));
+        app.set_input("draft", 5);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "old prompt");
+        let at = app.cursor;
+        app.key(CTRL_S);
+        assert_eq!((app.input.as_str(), app.cursor), ("old prompt", at), "nothing typed");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), ("draft", 5), "the walk still returns to the draft");
+    }
+
     #[test]
     fn multiline_dialog_keys_are_unchanged() {
         let (tx, _rx) = mpsc::channel();
@@ -4275,15 +4696,15 @@ mod render_tests {
         assert!(matches!(m.key(key(KeyCode::Char('s'), KeyModifiers::CONTROL)), Some(Reply::Text(t)) if t == "one\n2\n3"));
     }
 
-    const SHIFT_BACKSPACE: KeyEvent = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+    const CTRL_BACKSPACE: KeyEvent = KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL);
 
     #[test]
-    fn shift_backspace_deletes_words_in_the_chat() {
+    fn ctrl_backspace_deletes_words_in_the_chat() {
         let (mut app, rx) = idle_chat();
         let steps = |app: &mut App, text: &str, want: &[&str]| {
-            app.input = text.into();
+            app.set_input(text, text.chars().count());
             for w in want {
-                app.key(SHIFT_BACKSPACE);
+                app.key(CTRL_BACKSPACE);
                 assert_eq!(app.input, *w, "from {text:?}");
             }
         };
@@ -4293,30 +4714,30 @@ mod render_tests {
         steps(&mut app, "zażółć gęślą", &["zażółć ", ""]);
         assert!(rx.try_recv().is_err(), "nothing sent");
         // Plain Backspace still deletes one character.
-        app.input = "zażółć".into();
+        app.set_input("zażółć", 6);
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input, "zażół");
     }
 
     #[test]
-    fn shift_backspace_ends_a_history_walk() {
+    fn ctrl_backspace_ends_a_history_walk() {
         let (mut app, _rx) = idle_chat();
         send(&mut app, "A prompt");
         type_in(&mut app, "draft");
         key(&mut app, KeyCode::Up);
         assert_eq!(app.input, "A prompt");
-        app.key(SHIFT_BACKSPACE);
+        app.key(CTRL_BACKSPACE);
         assert_eq!(app.input, "A ");
         key(&mut app, KeyCode::Down);
         assert_eq!(app.input, "A ", "the old draft doesn't come back over the edit");
     }
 
     #[test]
-    fn shift_backspace_deletes_a_word_of_the_thread_draft() {
+    fn ctrl_backspace_deletes_a_word_of_the_thread_draft() {
         let (mut app, rx) = thread_app();
         app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
         type_in(&mut app, "what about shared links");
-        app.key(SHIFT_BACKSPACE);
+        app.key(CTRL_BACKSPACE);
         assert_eq!(app.thread_draft, "what about shared ");
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.thread_draft, "what about shared");
@@ -4324,13 +4745,13 @@ mod render_tests {
     }
 
     #[test]
-    fn shift_backspace_deletes_a_word_in_dialog_inputs() {
+    fn ctrl_backspace_deletes_a_word_in_dialog_inputs() {
         let (tx, _rx) = mpsc::channel();
         let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
         for ch in "one\ntwo three".chars() {
             assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
         }
-        assert!(m.key(SHIFT_BACKSPACE).is_none(), "doesn't submit");
+        assert!(m.key(CTRL_BACKSPACE).is_none(), "doesn't submit");
         assert_eq!(m.input.as_deref(), Some("one\ntwo "));
         assert!(m.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
         assert_eq!(m.input.as_deref(), Some("one\ntwo"));
@@ -4343,10 +4764,33 @@ mod render_tests {
         for ch in "keep it simple".chars() {
             assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
         }
-        assert!(m.key(SHIFT_BACKSPACE).is_none(), "doesn't submit");
+        assert!(m.key(CTRL_BACKSPACE).is_none(), "doesn't submit");
         assert_eq!(m.input.as_deref(), Some("keep it "));
         assert!(m.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)).is_none());
         assert_eq!(m.input.as_deref(), Some("keep it"));
+    }
+
+    #[test]
+    fn shift_backspace_deletes_one_character_like_backspace() {
+        let shift_backspace = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+        let (mut app, rx) = idle_chat();
+        app.set_input("fix the bug", 7);
+        app.key(shift_backspace);
+        assert_eq!((app.input.as_str(), app.cursor), ("fix th bug", 6), "the character before the cursor");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "shared links");
+        app.key(shift_backspace);
+        assert_eq!(app.thread_draft, "shared link");
+        assert!(rx.try_recv().is_err(), "nothing sent to the thread");
+        let (tx, _rx) = mpsc::channel();
+        let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
+        for ch in "two words".chars() {
+            assert!(m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).is_none());
+        }
+        assert!(m.key(shift_backspace).is_none(), "doesn't submit");
+        assert_eq!(m.input.as_deref(), Some("two word"));
     }
 
     #[test]
@@ -4355,10 +4799,10 @@ mod render_tests {
         type_in(&mut app, "fix the bug");
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input, "fix the bu");
-        app.input = "one\n".into();
+        app.set_input("one\n", 4);
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input, "one");
-        app.input.clear();
+        app.set_input("", 0);
         key(&mut app, KeyCode::Backspace);
         assert_eq!(app.input, "");
         assert!(rx.try_recv().is_err(), "nothing sent");
@@ -5106,7 +5550,7 @@ mod render_tests {
         key(&mut app, KeyCode::Down);
         assert_eq!(app.input, "half a thought", "a further ↓ changes nothing");
         // Nothing typed: ↓ past the newest empties the box.
-        app.input.clear();
+        app.set_input("", 0);
         key(&mut app, KeyCode::Up);
         assert_eq!(app.input, "second");
         key(&mut app, KeyCode::Down);
@@ -5155,7 +5599,7 @@ mod render_tests {
         assert_eq!(app.input, "B prompt\n");
         // Enter sends what a walk shows.
         while rx.try_recv().is_ok() {}
-        app.input.clear();
+        app.set_input("", 0);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Enter);
@@ -5171,7 +5615,7 @@ mod render_tests {
     fn what_goes_into_the_prompt_history() {
         let (mut app, rx) = idle_chat();
         let walk_back = |app: &mut App, n: usize| -> Vec<String> {
-            app.input.clear();
+            app.set_input("", 0);
             let mut seen = vec![];
             for _ in 0..n {
                 key(app, KeyCode::Up);
@@ -5396,6 +5840,18 @@ mod render_tests {
     }
 
     #[test]
+    fn a_short_chat_sits_at_the_bottom_of_the_conversation() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "hello");
+        let buf = frame(&app, 120, 30);
+        let ch = rect_of(&app, Region::Chat);
+        let row = |y: u16| selection_text(&buf, &[(y, ch.x, ch.right() - 1)]);
+        assert!(row(ch.y).trim().is_empty(), "the top is blank: {:?}", row(ch.y));
+        let at = (ch.y..ch.bottom()).find(|&y| row(y).contains("hello")).expect("hello is shown");
+        assert!(at >= ch.y + ch.height / 2, "hello at row {at}, inner {ch:?}");
+    }
+
+    #[test]
     fn panes_whose_content_fits_draw_a_plain_border() {
         let plain = |col: &str, what: &str| assert!(!col.is_empty() && col.chars().all(|c| c == '│'), "{what}: {col:?}");
         // The workflow screen: four lines in the agent pane, the Decisions tab.
@@ -5481,5 +5937,333 @@ mod render_tests {
         assert!(xs.iter().rev().skip(1).all(|l| l.len() == full), "every row but the last is full width: {rows:#?}");
         assert_eq!(rows.last().unwrap().len(), 300 % full);
         assert!(column(&buf, r.right(), r.y..r.bottom()).contains('┃') && buf[(r.right(), last)].symbol() == "┃", "the bar is shown");
+    }
+
+    // ------------------------------------------------- the Message box cursor
+
+    fn ctrl(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn left_and_right_move_one_character_and_stop_at_the_ends() {
+        let (mut app, rx) = idle_chat();
+        send(&mut app, "earlier");
+        type_in(&mut app, "zażółć");
+        for want in (0..6).rev() {
+            key(&mut app, KeyCode::Left);
+            assert_eq!(app.cursor, want, "one letter per press");
+        }
+        key(&mut app, KeyCode::Left);
+        assert_eq!((app.input.as_str(), app.cursor), ("zażółć", 0), "stops at the start, no history");
+        for want in 1..=6 {
+            key(&mut app, KeyCode::Right);
+            assert_eq!(app.cursor, want);
+        }
+        key(&mut app, KeyCode::Right);
+        assert_eq!((app.input.as_str(), app.cursor), ("zażółć", 6), "stops at the end");
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Left);
+        }
+        type_in(&mut app, "X");
+        assert_eq!((app.input.as_str(), app.cursor), ("zażXółć", 4), "typed at the cursor");
+        assert_eq!(rx.try_recv().unwrap(), "earlier");
+        assert!(rx.try_recv().is_err(), "nothing else sent");
+    }
+
+    #[test]
+    fn ctrl_left_and_right_jump_words() {
+        let (mut app, _rx) = idle_chat();
+        app.set_input("one two\nthree", 13);
+        for want in [8, 4, 0, 0] {
+            ctrl(&mut app, KeyCode::Left);
+            assert_eq!(app.cursor, want);
+        }
+        for want in [4, 8, 13, 13] {
+            ctrl(&mut app, KeyCode::Right);
+            assert_eq!(app.cursor, want);
+        }
+        app.set_input("foo.bar  baz", 12);
+        ctrl(&mut app, KeyCode::Left);
+        ctrl(&mut app, KeyCode::Left);
+        assert_eq!(app.cursor, 0, "foo.bar is one word");
+        assert_eq!(app.input, "foo.bar  baz");
+    }
+
+    #[test]
+    fn editing_keys_work_at_the_cursor() {
+        let (mut app, rx) = idle_chat();
+        app.set_input("fix the bug", 7);
+        type_in(&mut app, "X");
+        assert_eq!((app.input.as_str(), app.cursor), ("fix theX bug", 8));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!((app.input.as_str(), app.cursor), ("fix the bug", 7));
+        key(&mut app, KeyCode::Delete);
+        assert_eq!((app.input.as_str(), app.cursor), ("fix thebug", 7));
+        app.key(CTRL_BACKSPACE);
+        assert_eq!((app.input.as_str(), app.cursor), ("fix bug", 4), "the word before the cursor");
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert_eq!((app.input.as_str(), app.cursor), ("fix \nbug", 5));
+        app.set_input("zażółć", 3);
+        key(&mut app, KeyCode::Delete);
+        assert_eq!((app.input.as_str(), app.cursor), ("zażłć", 3));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!((app.input.as_str(), app.cursor), ("załć", 2));
+        // Nothing to delete at the ends.
+        app.set_input("abc", 0);
+        key(&mut app, KeyCode::Backspace);
+        app.key(CTRL_BACKSPACE);
+        assert_eq!((app.input.as_str(), app.cursor), ("abc", 0));
+        app.set_input("abc", 3);
+        key(&mut app, KeyCode::Delete);
+        assert_eq!((app.input.as_str(), app.cursor), ("abc", 3));
+        // Enter sends all of it, wherever the cursor is.
+        app.set_input("send all of this", 4);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(rx.try_recv().unwrap(), "send all of this");
+        assert_eq!((app.input.as_str(), app.cursor), ("", 0));
+    }
+
+    #[test]
+    fn up_and_down_move_a_line_and_recall_only_from_the_first_and_last() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "old");
+        let text = "first line\nsecond\nthird one";
+        app.set_input(text, text.chars().count());
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.input.as_str(), app.cursor), (text, 17), "column 9, clamped to the end of `second`");
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.input.as_str(), app.cursor), (text, 9), "column 9 again on the first line");
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.input.as_str(), app.cursor), ("old", 3), "the first line: history");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), (text, 9), "the draft, with its cursor");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), (text, 27), "down to the last line");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), (text, 27), "the last line, no walk: nothing");
+        // An empty box recalls at once.
+        app.set_input("", 0);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "old");
+    }
+
+    #[test]
+    fn a_run_of_up_and_down_keeps_its_column() {
+        let (mut app, _rx) = idle_chat();
+        let text = "0123456789ab\nxyz\n0123456789ab";
+        app.set_input(text, 27);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 16, "the end of xyz");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 10, "column 10 again");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.cursor, 27);
+        // Any other key forgets the column.
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.cursor, 9, "the column from after ←");
+    }
+
+    #[test]
+    fn where_the_cursor_lands_after_a_recall() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "p1 line1\nmore of p1");
+        send(&mut app, "p2 a\np2 b");
+        type_in(&mut app, "my draft");
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.input.as_str(), app.cursor), ("p2 a\np2 b", 4), "the end of its first line");
+        key(&mut app, KeyCode::Up);
+        assert_eq!((app.input.as_str(), app.cursor), ("p1 line1\nmore of p1", 8), "↑ again keeps walking");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), ("p1 line1\nmore of p1", 17), "↓ moves down inside it first, column 8");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), ("p2 a\np2 b", 9), "the end of the text");
+        key(&mut app, KeyCode::Down);
+        assert_eq!((app.input.as_str(), app.cursor), ("my draft", 7), "the draft where its cursor was");
+    }
+
+    #[test]
+    fn moving_the_cursor_doesnt_end_a_walk() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "A prompt");
+        send(&mut app, "B prompt");
+        type_in(&mut app, "dr");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Left);
+        ctrl(&mut app, KeyCode::Left);
+        ctrl(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.input, "B prompt");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "A prompt", "still walking");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, "dr");
+        // Delete is an edit: it ends the walk.
+        key(&mut app, KeyCode::Up);
+        ctrl(&mut app, KeyCode::Left);
+        ctrl(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Delete);
+        assert_eq!(app.input, " prompt");
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, " prompt", "the edit is the new draft");
+    }
+
+    #[test]
+    fn up_and_down_walk_the_rows_drawn() {
+        let (mut app, _rx) = idle_chat();
+        send(&mut app, "old");
+        let text = (1..=30).map(|i| format!("w{i:02}")).collect::<Vec<_>>().join(" ");
+        let n = text.chars().count();
+        // Before any draw the rows are the \n lines: one line, so ↑ recalls.
+        app.set_input(text.clone(), n);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "old");
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.input, text);
+        screen(&app, 70, 30);
+        let rows = input_rows(&text, app.input_w.get());
+        assert!(rows.len() >= 3, "wraps at {}: {rows:?}", app.input_w.get());
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, text, "not a recall");
+        assert_eq!(row_of(&rows, app.cursor), rows.len() - 2, "the row above");
+        let chars: Vec<char> = text.chars().collect();
+        let buf = frame(&app, 70, 30);
+        let under: Vec<String> = reversed(&buf).iter().map(|p| buf[*p].symbol().to_string()).collect();
+        assert_eq!(under, vec![chars.get(app.cursor).map_or(" ".to_string(), |c| c.to_string())], "the cursor's char is drawn reversed");
+        for _ in 2..rows.len() {
+            key(&mut app, KeyCode::Up);
+        }
+        assert_eq!(row_of(&rows, app.cursor), 0);
+        assert_eq!(app.input, text);
+        // ↓ walks the same drawn rows back down.
+        for want in 1..rows.len() {
+            key(&mut app, KeyCode::Down);
+            assert_eq!((app.input.as_str(), row_of(&rows, app.cursor)), (text.as_str(), want), "↓ to the row below");
+        }
+        for _ in 1..rows.len() {
+            key(&mut app, KeyCode::Up);
+        }
+        assert_eq!(row_of(&rows, app.cursor), 0);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "old", "the first row: history");
+    }
+
+    #[test]
+    fn the_message_box_draws_the_cursor_and_follows_it() {
+        let (mut app, _rx) = idle_chat();
+        app.set_input("hello world", 4);
+        let buf = frame(&app, 120, 30);
+        let under: Vec<&str> = reversed(&buf).iter().map(|p| buf[*p].symbol()).collect();
+        assert_eq!(under, vec!["o"]);
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("│ hello world ") && !s.contains('█'), "no █ inside the text\n{s}");
+        // Before a \n: the █ after the row's text.
+        app.set_input("one\ntwo", 3);
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("│ one█") && s.contains("│ two "), "{s}");
+        assert!(reversed(&frame(&app, 120, 30)).is_empty());
+        // More rows than the box shows: the cursor's row stays in view.
+        let text = (0..10).map(|i| format!("row{i}")).collect::<Vec<_>>().join("\n");
+        let n = text.chars().count();
+        let in_box = |app: &App| -> Vec<usize> {
+            let s = screen(app, 120, 30);
+            (0..10).filter(|i| s.contains(&format!("│ row{i}"))).collect()
+        };
+        app.set_input(text.clone(), n);
+        assert_eq!(in_box(&app), (4..10).collect::<Vec<_>>(), "typing at the end shows the last rows");
+        assert_eq!(message_box(&screen(&app, 120, 30)), "row9");
+        for _ in 0..6 {
+            key(&mut app, KeyCode::Up);
+        }
+        assert_eq!(in_box(&app), (3..9).collect::<Vec<_>>(), "moving up scrolls the box up");
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Up);
+        }
+        assert_eq!(in_box(&app), (0..6).collect::<Vec<_>>());
+        key(&mut app, KeyCode::Down);
+        assert_eq!(in_box(&app), (0..6).collect::<Vec<_>>(), "it moves only as far as needed");
+        // Typing at the end brings the last rows back.
+        for _ in 0..9 {
+            key(&mut app, KeyCode::Down);
+        }
+        type_in(&mut app, "!");
+        assert!(app.input.ends_with("row9!"), "{:?}", app.input);
+        assert_eq!(in_box(&app), (4..10).collect::<Vec<_>>(), "typing at the end shows the last rows");
+        // The chat pane shows 3.
+        app.set_input(text.clone(), 0);
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.unwrap())));
+        app.chat_open = true;
+        app.view = View::Workflow;
+        assert_eq!(in_box(&app), vec![0, 1, 2]);
+        app.set_input(text, n);
+        assert_eq!(in_box(&app), vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn no_position_or_width_panics() {
+        let text = "zaż ół\nć  x\n\nfoo.bar  gęś ";
+        let n = text.chars().count();
+        let shift = |code| KeyEvent::new(code, KeyModifiers::SHIFT);
+        let keys = [
+            KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('ę'), KeyModifiers::NONE),
+            CTRL_BACKSPACE,
+            shift(KeyCode::Enter),
+        ];
+        for width in [0, 1, 2, 3, 5, 8, 40] {
+            for at in 0..=n {
+                for k in keys {
+                    let (mut app, _rx) = idle_chat();
+                    send(&mut app, "sent\nbefore");
+                    app.set_input(text, at);
+                    app.input_w.set(width);
+                    for _ in 0..3 {
+                        app.key(k);
+                        assert!(app.cursor <= app.input.chars().count(), "{k:?} from {at} at {width}: {} in {:?}", app.cursor, app.input);
+                        app.input_lines(width, 3);
+                    }
+                }
+            }
+        }
+        // A stale cursor past the end is clamped, not used.
+        let (mut app, _rx) = idle_chat();
+        app.set_input("ab", 2);
+        app.cursor = 10;
+        app.input_lines(5, 3);
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!((app.input.as_str(), app.cursor), ("a", 1));
+    }
+
+    #[test]
+    fn the_thread_draft_and_dialogs_keep_their_arrow_keys() {
+        let (mut app, _rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "ab");
+        key(&mut app, KeyCode::Left);
+        type_in(&mut app, "c");
+        assert_eq!(app.thread_draft, "abc", "the thread draft still types at the end");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.thread_scroll, 1, "↑ still scrolls the thread");
+        let (tx, _rx) = mpsc::channel();
+        let mut m = Modal::new(Request::Multiline { prompt: "Describe the work".into() }, tx);
+        for code in [KeyCode::Char('a'), KeyCode::Left, KeyCode::Right, KeyCode::Char('b')] {
+            assert!(m.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+        }
+        assert_eq!(m.input.as_deref(), Some("ab"));
     }
 }

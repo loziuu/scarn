@@ -142,8 +142,11 @@ Saved
 const KEYS_DASHBOARD: &str = "\
 Keys (dashboard)
   Enter              send            Shift-Enter  new line
-  Shift-Backspace    delete word
-  ↑↓ PgUp PgDn End   scroll the chat
+  Ctrl-Backspace     delete the word before the cursor   Delete  the character after it
+  ← → Ctrl-← Ctrl-→  move the cursor: a character, a word
+  ↑ ↓                move a line; on the first / last line, the prompts sent before
+  PgUp PgDn End      scroll the chat
+  Ctrl-S             session pane: hide or show it in the chat view
   Ctrl-W             switch between the chat and the workflow
   c                  in the workflow view: open the chat pane under the agent output
   Esc                close the chat pane
@@ -1190,7 +1193,9 @@ mod tests {
     #[test]
     fn dashboard_keys_name_shift_enter_for_a_new_line() {
         assert!(KEYS_DASHBOARD.contains("Shift-Enter  new line"), "{KEYS_DASHBOARD}");
-        assert!(KEYS_DASHBOARD.contains("Shift-Backspace    delete word"), "{KEYS_DASHBOARD}");
+        assert!(KEYS_DASHBOARD.contains("Ctrl-Backspace     delete the word before the cursor   Delete  the character after it"), "{KEYS_DASHBOARD}");
+        assert!(!KEYS_DASHBOARD.contains("Shift-Backspace"), "Shift-Backspace no longer deletes a word: {KEYS_DASHBOARD}");
+        assert!(KEYS_DASHBOARD.contains("Ctrl-S             session pane"), "{KEYS_DASHBOARD}");
         for key in ["Ctrl-T", "Tab / Shift-Tab", "Alt-1..9", "Alt-Y", "Alt-E", "pause the work"] {
             assert!(KEYS_DASHBOARD.contains(key), "{key}: {KEYS_DASHBOARD}");
         }
@@ -1198,6 +1203,18 @@ mod tests {
         // Split, so a grep for the old key over src only finds real UI text.
         assert!(!KEYS_DASHBOARD.contains(concat!("Alt", "-Enter")), "{KEYS_DASHBOARD}");
         assert!(!help().contains(concat!("Alt", "-Enter")));
+    }
+
+    #[test]
+    fn dashboard_keys_name_the_cursor_keys() {
+        for line in [
+            "  ← → Ctrl-← Ctrl-→  move the cursor: a character, a word\n",
+            "  ↑ ↓                move a line; on the first / last line, the prompts sent before\n",
+            "  PgUp PgDn End      scroll the chat\n",
+        ] {
+            assert!(KEYS_DASHBOARD.contains(line), "{line:?}: {KEYS_DASHBOARD}");
+        }
+        assert!(!KEYS_DASHBOARD.contains("↑↓ PgUp"), "↑↓ no longer scroll the chat: {KEYS_DASHBOARD}");
     }
 
     #[test]

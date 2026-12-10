@@ -324,9 +324,11 @@ pub struct DashboardConfig {
     /// % of the right side for agent output; the tabs get the rest.
     pub agent_pane: u16,
     pub default_tab: TabName,
-    /// Lavender by default. A terminal colour name (`magenta`, `lightblue`, …), an index (`208`)
-    /// or `#rrggbb`.
-    pub accent: String,
+    /// The colour scheme: `everforest` (the default) or `scarn` (warm).
+    pub theme: crate::ui::theme::ThemeName,
+    /// The theme's own accent when unset. A terminal colour name (`magenta`, `lightblue`, …),
+    /// an index (`208`) or `#rrggbb`.
+    pub accent: Option<String>,
     pub show_cost: bool,
     pub tool_calls: ToolCalls,
     /// Capture the mouse: drag selects inside one pane and copies through
@@ -341,7 +343,8 @@ impl Default for DashboardConfig {
             sidebar_width: 26,
             agent_pane: 58,
             default_tab: TabName::Proof,
-            accent: crate::ui::theme::DEFAULT_ACCENT.into(),
+            theme: Default::default(),
+            accent: None,
             show_cost: true,
             tool_calls: ToolCalls::All,
             mouse: true,
@@ -382,8 +385,10 @@ impl UiConfig {
         if !(20..=80).contains(&d.agent_pane) {
             bail!("ui.dashboard.agent_pane must be 20–80 (%), not {}", d.agent_pane);
         }
-        if d.accent.parse::<ratatui::style::Color>().is_err() {
-            bail!("ui.dashboard.accent: `{}` isn't a colour (use a name like `cyan`, an index like `208`, or `#rrggbb`)", d.accent);
+        if let Some(accent) = &d.accent
+            && accent.parse::<ratatui::style::Color>().is_err()
+        {
+            bail!("ui.dashboard.accent: `{accent}` isn't a colour (use a name like `cyan`, an index like `208`, or `#rrggbb`)");
         }
         if self.simple.tail_lines == 0 {
             bail!("ui.simple.tail_lines must be at least 1");
@@ -777,7 +782,7 @@ mod tests {
         deep_merge(&mut base, over);
         let ui: UiConfig = base.try_into().unwrap();
         assert_eq!(ui.mode, UiMode::Simple);
-        assert_eq!(ui.dashboard.accent, "#ff8800");
+        assert_eq!(ui.dashboard.accent.as_deref(), Some("#ff8800"));
         assert!(!ui.dashboard.show_cost);
         assert_eq!(ui.dashboard.agent_pane, 58);
         ui.validate().unwrap();
@@ -786,11 +791,14 @@ mod tests {
     #[test]
     fn bad_ui_values_are_refused() {
         let mut ui = UiConfig::default();
-        ui.dashboard.accent = "mauve-ish".into();
+        ui.dashboard.accent = Some("mauve-ish".into());
         assert!(ui.validate().unwrap_err().to_string().contains("accent"));
         let mut ui = UiConfig::default();
         ui.dashboard.agent_pane = 95;
         assert!(ui.validate().is_err());
+        assert!(toml::from_str::<UiConfig>("[dashboard]\ntheme = \"gruvbox\"").is_err());
+        let ui: UiConfig = toml::from_str("[dashboard]\ntheme = \"everforest\"").unwrap();
+        assert_eq!(ui.dashboard.theme, crate::ui::theme::ThemeName::Everforest);
         let typo: Result<UiConfig, _> = toml::from_str("[dashboard]\nacent = \"red\"");
         assert!(typo.is_err());
     }
@@ -950,7 +958,7 @@ mod tests {
         let cfg = Config::load_files(&[user.clone(), tmp.path().join("missing.toml"), repo.clone()]).unwrap();
         assert_eq!(cfg.loaded_from, vec![user, repo.clone()]);
         assert_eq!(cfg.default_agent, "codex");
-        assert_eq!(cfg.ui.dashboard.accent, "#ff8800");
+        assert_eq!(cfg.ui.dashboard.accent.as_deref(), Some("#ff8800"));
         assert!(!cfg.ui.dashboard.show_cost);
         std::fs::write(&repo, "nope = 1\n").unwrap();
         assert!(format!("{:#}", Config::load_files(std::slice::from_ref(&repo)).unwrap_err()).contains(&repo.display().to_string()));

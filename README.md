@@ -69,12 +69,17 @@ agent session that gave it, so a resumed chat can resume that session.
 In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
 needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in
 others, such as GNOME Terminal or tmux without `extended-keys`, it sends like Enter.
-`Shift-Backspace` is delete word: it deletes the last word in the chat, the workflow
-thread and dialogs. Terminals without the kitty keyboard protocol (the same ones) treat
-it like Backspace, so it deletes one character.
-`↑` and `↓` recall the prompts sent before in this session, the way a shell does
-(`↓` past the newest gives back what you were typing); `PgUp`/`PgDn`, `End` and the
-wheel scroll the conversation.
+`Ctrl-Backspace` is delete word: in the chat it deletes the word before the cursor, in
+the workflow thread and dialogs the last word. In terminals without the kitty keyboard
+protocol (the same ones) Ctrl-Backspace doesn't delete a word: it arrives as plain
+Backspace or as Ctrl-H, depending on the terminal. `Shift-Backspace` deletes one
+character, like Backspace.
+The chat's Message box has a cursor: `←`/`→` move it one character, `Ctrl-←`/`Ctrl-→`
+one word, and `↑`/`↓` one line (the lines as drawn, so a long wrapped line counts as
+several). Typing, `Backspace` and `Delete` work at the cursor. On the first line `↑`,
+and on the last line `↓`, recall the prompts sent before in this session, the way a
+shell does (`↓` past the newest gives back what you were typing); `PgUp`/`PgDn`, `End`
+and the wheel scroll the conversation.
 
 **Agent memory.** An agent can keep its own memory, outside what scarn sends it.
 Claude Code's auto memory is one example. An agent's `chat_args` are added to every
@@ -96,7 +101,8 @@ told which work is running and where its `state.md` is. So you can ask "why did 
 review flag that?" without it touching the tree. When a step asks you something, it
 lands in the [workflow thread](#the-workflow-thread) and nothing takes the focus:
 `Ctrl-T` goes there. In the simple interface there is only one stdin, so the chat waits
-until the workflow ends.
+until the workflow ends. In the chat view, `Ctrl-S` hides the Session pane on the left
+so the chat takes the whole width (again shows it).
 
 ## Two interfaces
 
@@ -152,7 +158,7 @@ until the workflow ends.
 Both can be configured in `[ui]` (see `scarn.example.toml`):
 - for the dashboard: the sidebar width, how much space goes to agent output versus the
   tabs, which tab it opens on (`proof` by default; the old `log` still works and opens
-  `proof`), the accent colour, whether to show the cost, how much
+  `proof`), the colour theme (`everforest` by default, or the warm `scarn`) and accent colour, whether to show the cost, how much
   agent activity to stream, and whether it handles the mouse (`mouse = false` gives
   the terminal's own selection and wheel back)
 - for the simple interface: full output, only the last lines, or none, and colours on
