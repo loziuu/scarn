@@ -3,7 +3,7 @@
 The `/gangbang` workflow as a standalone harness: profile → triage → design or
 diagnosis → build loop (implement → test → review) → final check → manual checks →
 acceptance. You can plug **any coding agent CLI** into **any step**: Claude Code,
-Codex, Copilot, aider, and so on. The steps and their order are files you can
+Codex, Copilot, pi, aider, and so on. The steps and their order are files you can
 override or add to: see [Steps and workflows](#steps-and-workflows).
 
 It's also a chat: plain `scarn` opens a conversation with the agent of your choice,
@@ -35,7 +35,7 @@ scarn config [--prompt triage.md | --step review | --workflow bug]
 |---|---|
 | `/run <request>` | start the workflow. The conversation so far goes into its `state.md` ("From the chat that started this"), so steps treat what you agreed as your decisions |
 | `/resume [slug]` | continue unfinished work |
-| `/work` | the workflows page: every workflow, newest first, with its status, cost and tokens, and the project's total. Pick one to see its details and resume, rename or delete it (also `/workflows`, `/w`). Cost comes from the Claude runs' saved streams (USD) and Copilot's usage files (AI credits), so agents that don't report usage count as $0. While a workflow runs, the list is printed and the actions wait until it's done or paused |
+| `/work` | the workflows page: every workflow, newest first, with its status, cost and tokens, and the project's total. Pick one to see its details and resume, rename or delete it (also `/workflows`, `/w`). Cost comes from the Claude and pi runs' saved streams (USD) and Copilot's usage files (AI credits), so agents that don't report usage count as $0. While a workflow runs, the list is printed and the actions wait until it's done or paused |
 | `/list` | this project's work, as `scarn list` shows it (also `/ls`) |
 | `/doctor` | check git, config, agents, workflows and the knowledge base, as `scarn doctor` does |
 | `/agent [name]` | list the agents, or switch. The new agent hears what it missed |
@@ -434,6 +434,14 @@ tools, `scarn tools` lists only those, and `scarn tools run` refuses the others
 `readonly_args` allow `Bash(scarn tools:*)`, `Bash(scarn kb:*)` and `Bash(scarn mem:*)`;
 a config written by `scarn init` before that needs them added by hand.
 
+pi has no per-command permissions, so the pi preset's `readonly_args` allow only the
+`read`, `grep`, `find`, `ls` and `bash` tools (`--tools`, no MCP) and load scarn's bash
+gate with `-e {pi_readonly}`. scarn writes the gate to `~/.scarn/agents/pi-readonly.ts`
+when a run needs it (and rewrites it if it was changed). It blocks every `bash` call
+except `git`, `scarn tools|kb|mem` and `cd`, piped into `head`, `tail`, `grep`, `wc`,
+`sort` or `uniq` at most, with no `>`/`<` redirects (`2>/dev/null` and `2>&1` aside),
+backticks or `$(…)`. Like the rest, it guards against mistakes; it isn't a sandbox.
+
 ## Configuration
 
 `scarn init` writes the defaults to `~/.config/scarn/config.toml`
@@ -446,16 +454,23 @@ tables.
 
 `scarn.example.toml` documents every key. The presets for `codex` and `copilot` have not been run
 here (those CLIs weren't installed): check their flags with `scarn doctor` and a
-first run.
+first run. The `pi` preset was run here with pi 1.9.1: `pi --mode json`, the prompt on
+stdin (`output = "pi-json"`), resuming with `--session <id>`. pi uses its own model and
+provider settings; add `--model` to `args` to pick one.
 
 **Usage and cost** are per agent type, set by the agent's `usage` key: `claude-stream`
 (USD, read from the stream; the default for `output = "claude-stream-json"`),
-`copilot-file` (AI credits, `AIC`, read from the file Copilot writes for
-`--usage-output-file {usage_file}`) or `none`. `{usage_file}` expands to
+`pi-stream` (USD and tokens, summed over the run's messages in pi's stream; the default
+for `output = "pi-json"`), `copilot-file` (AI credits, `AIC`, read from the file Copilot writes for
+`--usage-output-file {usage_file}`) or `none`. pi's `$` is pi's own estimate from its
+model price table: with a subscription provider it may differ from what you're billed.
+`{usage_file}` expands to
 `<report>.usage.json` in the work's `reports/`. The two units are never converted: a work
 that used both shows `$0.42 + 12.4 AIC`, and `12.4+ AIC` when Copilot flagged its figure
 as incomplete. Missing or unreadable usage never fails a run. `scarn doctor` flags
-`usage = "copilot-file"` without `{usage_file}` in the args.
+`usage = "copilot-file"` without `{usage_file}` in the args, and a stream source without
+its stream (`usage = "pi-stream"` without `output = "pi-json"`, `usage = "claude-stream"`
+without `output = "claude-stream-json"`).
 
 ## Windows
 
@@ -468,7 +483,8 @@ under `%USERPROFILE%\.scarn` when `HOME` isn't set, and stops agents with
 - The agent lookup (`scarn doctor`, the chat's agent switch) matches the exact
   file name and doesn't add `.exe` or `.cmd`, so an agent named without its
   extension shows as not on PATH. Name the agent's command with its extension
-  in the config, e.g. `command = "claude.exe"` or `command = "codex.cmd"`.
+  in the config, e.g. `command = "claude.exe"`, `command = "codex.cmd"` or
+  `command = "pi.cmd"` (plain `pi` finds pi's POSIX launcher, which Windows can't run).
 - Some tests run a Unix `true` command as a stand-in agent, so `cargo test`
   doesn't fully pass on Windows.
 

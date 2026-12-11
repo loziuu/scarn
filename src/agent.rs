@@ -202,13 +202,20 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     let copilot_usage = inv.agent.usage_source() == UsageSource::CopilotFile;
     let usage_path = inv.out_file.with_extension("usage.json");
     let usage_file = usage_path.to_string_lossy();
+    let pi_gate = if inv.extra_args.iter().chain(base.iter()).any(|a| a.contains(PI_READONLY_ARG)) {
+        Some(write_pi_readonly(&crate::config::home().join(".scarn"))?)
+    } else {
+        None
+    };
+    let pi_gate = pi_gate.as_deref().map(Path::to_string_lossy).unwrap_or_default();
     let args: Vec<String> = inv
         .extra_args
         .iter()
         .chain(base.iter())
         .map(|a| {
             let a = if copilot_usage { a.replace("{usage_file}", &usage_file) } else { a.clone() };
-            a.replace("{prompt_file}", &prompt_file)
+            a.replace(PI_READONLY_ARG, &pi_gate)
+                .replace("{prompt_file}", &prompt_file)
                 .replace("{cwd}", &cwd)
                 .replace("{config_dir}", &cfg_dir)
                 .replace("{scarn_dir}", &scarn_dir)
@@ -256,13 +263,13 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
     });
 
     let mut raw = String::new();
-    let mut stream = StreamState::default();
+    let mut stream = StreamState::new(inv.agent.output);
     for line in BufReader::new(child.stdout.take().expect("piped")).lines().map_while(Result::ok) {
         raw.push_str(&line);
         raw.push('\n');
         match inv.agent.output {
             OutputFormat::Text => ui::agent_line(inv.label, &line),
-            OutputFormat::ClaudeStreamJson => {
+            OutputFormat::ClaudeStreamJson | OutputFormat::PiJson => {
                 for shown in stream.event(&line) {
                     ui::agent_line(inv.label, &shown);
                 }
@@ -284,7 +291,7 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
 
     let report = match inv.agent.output {
         OutputFormat::Text => raw,
-        OutputFormat::ClaudeStreamJson => {
+        OutputFormat::ClaudeStreamJson | OutputFormat::PiJson => {
             std::fs::write(inv.out_file.with_extension("stream.jsonl"), &raw)?;
             stream.report()
         }
@@ -305,7 +312,7 @@ pub fn run_full(inv: &Invocation) -> Result<RunOutput> {
         let tail: Vec<&str> = err.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
         let why = if stream.is_error { format!("the agent reported an error: {}", stream.errors()) } else { tail.join("\n") };
         let e = anyhow!("agent `{}` failed ({status})\n{why}", inv.agent_name);
-        let never_started = inv.agent.output == OutputFormat::ClaudeStreamJson && !stream.started;
+        let never_started = inv.agent.output != OutputFormat::Text && !stream.started;
         return Err(if never_started { e.context(NoSession) } else { e });
     }
     Ok(RunOutput { report, session_id: stream.session_id, usage })
@@ -332,16 +339,51 @@ pub fn copilot_spent(json: &str) -> Option<Usage> {
     })
 }
 
-/// The lines a saved Claude stream showed live: each event through the same
-/// parser `run_full` used, so the dashboard's history matches what streamed.
+/// The arg placeholder for the path of scarn's read-only gate for pi.
+const PI_READONLY_ARG: &str = "{pi_readonly}";
+
+/// scarn's read-only gate for pi: an extension that blocks `bash` calls
+/// other than git, `scarn tools|kb|mem`, `cd` and read-only filters.
+pub const PI_READONLY: &str = include_str!("../agents/pi-readonly.ts");
+
+/// Writes the gate to `<scarn_dir>/agents/pi-readonly.ts` unless it's
+/// already there unchanged, and returns its path.
+fn write_pi_readonly(scarn_dir: &Path) -> Result<std::path::PathBuf> {
+    let path = scarn_dir.join("agents/pi-readonly.ts");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PI_READONLY) {
+        std::fs::create_dir_all(scarn_dir.join("agents")).with_context(|| format!("creating {}", scarn_dir.join("agents").display()))?;
+        std::fs::write(&path, PI_READONLY).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(path)
+}
+
+/// Which agent wrote a saved `.stream.jsonl`: pi's starts with a `session`
+/// record, which Claude never sends.
+fn saved_format(jsonl: &str) -> OutputFormat {
+    match jsonl.lines().find_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        Some(v) if v["type"] == "session" => OutputFormat::PiJson,
+        _ => OutputFormat::ClaudeStreamJson,
+    }
+}
+
+/// The lines a saved Claude or pi stream showed live: each event through the
+/// same parser `run_full` used, so the dashboard's history matches what streamed.
 pub fn replay(jsonl: &str) -> Vec<String> {
-    let mut stream = StreamState::default();
+    let mut stream = StreamState::new(saved_format(jsonl));
     jsonl.lines().flat_map(|l| stream.event(l)).collect()
 }
 
-/// What a saved Claude stream spent: its `result` events, added up. None
-/// when it has none (a text agent's output, a run that died early).
+/// What a saved stream spent: Claude's `result` events, or pi's messages,
+/// added up. None when it has none (a text agent's output, a run that died
+/// early).
 pub fn spent(jsonl: &str) -> Option<Usage> {
+    if saved_format(jsonl) == OutputFormat::PiJson {
+        let mut stream = StreamState::new(OutputFormat::PiJson);
+        jsonl.lines().for_each(|l| {
+            stream.event(l);
+        });
+        return stream.usage;
+    }
     jsonl
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -353,11 +395,15 @@ pub fn spent(jsonl: &str) -> Option<Usage> {
         })
 }
 
-/// Claude Code's `--output-format stream-json`: one JSON event per line.
-/// Tool calls and text are shown as they happen; the final `result`
-/// event carries the report and the cost.
+/// An agent's JSON stream, one event per line: Claude Code's
+/// `--output-format stream-json` (the final `result` event carries the
+/// report and the cost) or pi's `--mode json` (the last assistant message
+/// is the report, usage comes per message). Tool calls and text are shown
+/// as they happen.
 #[derive(Default)]
 struct StreamState {
+    /// Which agent's events; anything but `PiJson` is read as Claude's.
+    format: OutputFormat,
     texts: Vec<String>,
     result: Option<String>,
     /// The `result` event's `errors`, when it failed.
@@ -365,15 +411,29 @@ struct StreamState {
     usage: Option<Usage>,
     is_error: bool,
     session_id: Option<String>,
-    /// Saw the `init` event: the session ran.
+    /// Saw the `init` event (pi: the `session` record): the session ran.
     started: bool,
+    /// pi: the last assistant message's `stopReason` and `errorMessage`.
+    pi_stop: Option<String>,
+    pi_error: Option<String>,
+    /// pi: `agent_settled` said the run was aborted.
+    pi_aborted: bool,
+    /// pi: `turn_end` events seen.
+    pi_turns: u64,
 }
 
 impl StreamState {
+    fn new(format: OutputFormat) -> StreamState {
+        StreamState { format, ..Default::default() }
+    }
+
     fn event(&mut self, line: &str) -> Vec<String> {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return if line.trim().is_empty() { vec![] } else { vec![line.to_string()] };
         };
+        if self.format == OutputFormat::PiJson {
+            return self.pi_event(&v);
+        }
         if let Some(id) = v["session_id"].as_str() {
             self.session_id = Some(id.to_string());
         }
@@ -424,7 +484,93 @@ impl StreamState {
         }
     }
 
+    /// One pi event (P2 in docs/pi.md). `message_update`, `turn_end` and
+    /// `agent_end` repeat what `message_end` says, so they're ignored.
+    fn pi_event(&mut self, v: &Value) -> Vec<String> {
+        match v["type"].as_str() {
+            Some("session") => {
+                if let Some(id) = v["id"].as_str() {
+                    self.session_id = Some(id.to_string());
+                }
+                self.started = true;
+                vec!["↳ session started".into()]
+            }
+            Some("message_end") => {
+                let m = &v["message"];
+                if m["usage"].is_object() {
+                    self.add_usage(pi_usage(&m["usage"]));
+                }
+                if m["role"] != "assistant" {
+                    return vec![];
+                }
+                let text: Vec<&str> =
+                    m["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect();
+                let text = text.join("\n");
+                self.pi_stop = m["stopReason"].as_str().map(String::from);
+                self.pi_error = m["errorMessage"].as_str().filter(|e| !e.is_empty()).map(String::from);
+                self.pi_settle();
+                let shown = text.lines().map(String::from).collect();
+                if !text.is_empty() {
+                    self.texts.push(text.clone());
+                }
+                self.result = Some(text);
+                shown
+            }
+            Some("compaction_end") if v["result"]["usage"].is_object() => {
+                self.add_usage(pi_usage(&v["result"]["usage"]));
+                vec![]
+            }
+            Some("tool_execution_start") => {
+                vec![format!("⚙ {} {}", v["toolName"].as_str().unwrap_or("?"), tool_summary(&v["args"]))]
+            }
+            Some("tool_execution_end") if v["isError"] == true => {
+                let r = &v["result"];
+                let text = match r {
+                    Value::String(s) => s.clone(),
+                    _ => match r["content"].as_array() {
+                        Some(blocks) => blocks.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                        None => r.to_string(),
+                    },
+                };
+                vec![format!("↳ error: {}", first_line(&text, 160))]
+            }
+            Some("auto_retry_start") => vec![format!(
+                "↳ retrying ({}/{}): {}",
+                v["attempt"].as_u64().unwrap_or(0),
+                v["maxAttempts"].as_u64().unwrap_or(0),
+                first_line(v["errorMessage"].as_str().unwrap_or(""), 160)
+            )],
+            Some("turn_end") => {
+                self.pi_turns += 1;
+                vec![]
+            }
+            Some("agent_settled") => {
+                self.pi_aborted |= v["aborted"] == true;
+                self.pi_settle();
+                vec![format!("■ {} after {} turns", if self.is_error { "failed" } else { "done" }, self.pi_turns)]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// pi: the run failed when its last reply did or it was aborted.
+    fn pi_settle(&mut self) {
+        let stopped_badly = matches!(self.pi_stop.as_deref(), Some("error" | "aborted" | "length"));
+        self.is_error = stopped_badly || self.pi_aborted;
+    }
+
+    fn add_usage(&mut self, u: Usage) {
+        self.usage.get_or_insert_with(Usage::default).add(&u);
+    }
+
     fn errors(&self) -> String {
+        if self.format == OutputFormat::PiJson {
+            return match (&self.pi_error, self.pi_stop.as_deref()) {
+                (Some(e), _) => e.clone(),
+                (None, Some("length")) => "the reply hit the model's output limit".into(),
+                _ => "aborted".into(),
+            };
+        }
         match (&self.result, self.result_errors.is_empty()) {
             (Some(r), _) if !r.is_empty() => r.clone(),
             (_, false) => self.result_errors.join("; "),
@@ -465,6 +611,20 @@ fn usage(v: &Value) -> Usage {
         cache_write: n("cache_creation_input_tokens"),
         cache_read: n("cache_read_input_tokens"),
         output: n("output_tokens"),
+        ..Default::default()
+    }
+}
+
+/// One pi `usage` object (a message's or a compaction's). `reasoning` is
+/// already inside `output`. Missing fields count as 0.
+fn pi_usage(u: &Value) -> Usage {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    Usage {
+        cost: u["cost"]["total"].as_f64().unwrap_or(0.0),
+        input: n("input"),
+        cache_read: n("cacheRead"),
+        cache_write: n("cacheWrite"),
+        output: n("output"),
         ..Default::default()
     }
 }
@@ -514,6 +674,38 @@ pub fn sh_agent(script: &str) -> AgentConfig {
         capabilities: vec![],
         env: Default::default(),
     }
+}
+
+/// A fake `pi` (tests only), on Unix and Windows: an executable in `dir`
+/// that prints `stream` with `@ARGS@` replaced by the args it got and
+/// `@RO@` by `SCARN_READONLY` (`unset` without it), then exits `exit`. The
+/// pi preset's format, prompt (stdin) and resume settings, no args. On
+/// Windows the args' backslashes become `/`, so a path stays valid JSON.
+#[cfg(test)]
+pub fn fake_pi(dir: &Path, name: &str, stream: &str, exit: i32) -> AgentConfig {
+    let data = dir.join(format!("{name}.jsonl"));
+    std::fs::write(&data, stream).unwrap();
+    let command = if cfg!(windows) {
+        let print = if stream.is_empty() {
+            String::new()
+        } else {
+            format!("powershell -NoProfile -Command \"(Get-Content -Raw '{}').Replace('@ARGS@', '%*'.Replace([char]92, '/')).Replace('@RO@', '%SCARN_READONLY%')\"\r\n", data.display())
+        };
+        let p = dir.join(format!("{name}.cmd"));
+        std::fs::write(&p, format!("@echo off\r\nif not defined SCARN_READONLY set SCARN_READONLY=unset\r\n{print}exit /b {exit}\r\n")).unwrap();
+        p
+    } else {
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\nsed -e \"s|@ARGS@|$*|\" -e \"s|@RO@|${{SCARN_READONLY:-unset}}|\" '{}'\nexit {exit}\n", data.display())).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+    let pi = &crate::config::Config::load(None).unwrap().agents["pi"];
+    AgentConfig { command: command.to_string_lossy().into_owned(), args: vec![], readonly_args: None, ..pi.clone() }
 }
 
 /// The pid of the running agent labelled `label`, once it has started.
@@ -793,6 +985,185 @@ mod tests {
         assert!(s.is_error && !s.started);
         assert_eq!(s.errors(), "No conversation found with session ID: 0000");
         assert_eq!(s.usage.map(|u| u.tokens()), Some(0));
+    }
+
+    /// A pi 1.9.1 `--mode json` run: a tool call, a failed tool, a retry,
+    /// a compaction and a final reply, with pi's repeats.
+    const PI_STREAM: &str = r#"{"type":"session","version":3,"id":"01a2650a-sess","timestamp":"2026-12-11T12:00:00Z","cwd":"/r"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"do it"}]}}
+{"type":"message_start","message":{"role":"assistant","content":[]}}
+{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Look"}]},"assistantMessageEvent":{"type":"text_delta","delta":"Look"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Looking first."},{"type":"toolCall","name":"bash","arguments":{"command":"ls -la"}}],"stopReason":"toolUse","usage":{"input":100,"output":10,"cacheRead":5,"cacheWrite":1,"reasoning":3,"totalTokens":116,"cost":{"total":0.01}}}}
+{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls -la"}}
+{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"ls: cannot open\nmore"}]},"isError":true}
+{"type":"message_end","message":{"role":"toolResult","content":[],"usage":{"input":7,"output":2,"cost":{"total":0.002}}}}
+{"type":"turn_end","message":{"role":"assistant","usage":{"input":100,"cost":{"total":0.01}}}}
+{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":2000,"errorMessage":"529 overloaded"}
+{"type":"compaction_end","reason":"threshold","result":{"summary":"s","usage":{"input":50,"output":5,"cost":{"total":0.003}}}}
+not json
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done.\nall good"}],"stopReason":"stop","usage":{"input":200,"output":20,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.02}}}}
+{"type":"turn_end","message":{"role":"assistant","usage":{"input":200,"cost":{"total":0.02}}}}
+{"type":"agent_end","messages":[{"role":"assistant","usage":{"input":200,"cost":{"total":0.02}}}]}
+{"type":"agent_settled","aborted":false}
+"#;
+
+    fn pi(jsonl: &str) -> (StreamState, Vec<String>) {
+        let mut s = StreamState::new(OutputFormat::PiJson);
+        let shown = jsonl.lines().flat_map(|l| s.event(l)).collect();
+        (s, shown)
+    }
+
+    #[test]
+    fn parses_a_pi_stream() {
+        let (s, shown) = pi(PI_STREAM);
+        assert_eq!(s.session_id.as_deref(), Some("01a2650a-sess"));
+        assert!(s.started && !s.is_error);
+        assert_eq!(s.report(), "done.\nall good");
+        let u = s.usage.unwrap();
+        assert!((u.cost - 0.035).abs() < 1e-9, "{u:?}");
+        assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (357, 37, 5, 1));
+        assert_eq!(
+            shown,
+            [
+                "↳ session started",
+                "Looking first.",
+                "⚙ bash ls -la",
+                "↳ error: ls: cannot open",
+                "↳ retrying (1/3): 529 overloaded",
+                "not json",
+                "done.",
+                "all good",
+                "■ done after 2 turns",
+            ]
+        );
+        assert_eq!(replay(PI_STREAM), shown);
+        assert_eq!(spent(PI_STREAM), Some(u));
+    }
+
+    #[test]
+    fn a_pi_run_fails_by_its_last_reply() {
+        let reply = |stop: &str, err: &str| {
+            format!(r#"{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"{stop}"}}],"stopReason":"{stop}"{err}}}}}"#)
+        };
+        let head = r#"{"type":"session","id":"s"}"#;
+        let (s, _) = pi(&[head, &reply("error", r#","errorMessage":"429 rate limited""#)].join("\n"));
+        assert!(s.is_error);
+        assert_eq!(s.errors(), "429 rate limited");
+        let (s, _) = pi(&[head, &reply("length", "")].join("\n"));
+        assert!(s.is_error);
+        assert_eq!(s.errors(), "the reply hit the model's output limit");
+        let (s, _) = pi(&[head, &reply("aborted", "")].join("\n"));
+        assert!(s.is_error);
+        assert_eq!(s.errors(), "aborted");
+        let (s, shown) = pi(&[head, &reply("stop", ""), r#"{"type":"agent_settled","aborted":true}"#].join("\n"));
+        assert!(s.is_error);
+        assert_eq!(shown.last().map(String::as_str), Some("■ failed after 0 turns"));
+        // An automatic retry that succeeds: its text is the report.
+        let (s, _) = pi(&[head, &reply("error", r#","errorMessage":"529""#), &reply("stop", "")].join("\n"));
+        assert!(!s.is_error);
+        assert_eq!(s.report(), "stop");
+        let (s, _) = pi(head);
+        assert!(!s.is_error && s.started);
+        assert_eq!(s.report(), "");
+        assert_eq!(s.usage, None);
+    }
+
+    #[test]
+    fn the_pi_gate_is_written_on_demand_and_kept_as_shipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_pi_readonly(dir.path()).unwrap();
+        assert_eq!(path, dir.path().join("agents/pi-readonly.ts"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PI_READONLY);
+        std::fs::write(&path, "changed").unwrap();
+        write_pi_readonly(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PI_READONLY);
+    }
+
+    /// A pi run whose final reply ends with a step's result block; `stop`
+    /// is the last message's `stopReason`.
+    fn pi_step_stream(stop: &str) -> String {
+        let reply = r#"Tested.\n```json\n{\"summary\": \"all proven\", \"asks\": [], \"escalate\": null, \"status\": \"pass\"}\n```"#;
+        let err = if stop == "error" { r#","errorMessage":"500 internal error""# } else { "" };
+        PI_STREAM.replace(r#""text":"done.\nall good"}],"stopReason":"stop""#, &format!(r#""text":"{reply}"}}],"stopReason":"{stop}"{err}"#))
+    }
+
+    fn run_pi(dir: &Path, label: &str, agent: &AgentConfig, readonly: bool) -> Result<RunOutput> {
+        run_full(&Invocation {
+            agent_name: "pi",
+            agent,
+            prompt: "do it",
+            prompt_file: &dir.join(format!("{label}.prompt.md")),
+            out_file: &dir.join(format!("{label}.md")),
+            cwd: dir,
+            readonly,
+            label,
+            extra_args: &[],
+        })
+    }
+
+    #[test]
+    fn a_pi_run_saves_its_stream_and_reports_its_last_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = pi_step_stream("stop");
+        let agent = fake_pi(dir.path(), "pi-ok", &stream, 0);
+        let out = run_pi(dir.path(), "r1p1-test-area", &agent, false).unwrap();
+        assert_eq!(out.session_id.as_deref(), Some("01a2650a-sess"));
+        let u = out.usage.unwrap();
+        assert!((u.cost - 0.035).abs() < 1e-9, "{u:?}");
+        assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (357, 37, 5, 1));
+        assert!(out.report.starts_with("Tested.\n```json\n"), "{}", out.report);
+        assert_eq!(std::fs::read_to_string(dir.path().join("r1p1-test-area.md")).unwrap(), out.report);
+        let saved = std::fs::read_to_string(dir.path().join("r1p1-test-area.stream.jsonl")).unwrap();
+        let lines = |s: &str| s.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        assert_eq!(lines(&saved), lines(&stream), "pi's stdout, as it came");
+        assert_eq!(spent(&saved), Some(u), "the saved stream counts the same");
+        let r: crate::results::GenericResult = crate::results::parse(&out.report).unwrap();
+        assert_eq!((r.common.summary.as_str(), r.status.as_str()), ("all proven", "pass"));
+    }
+
+    #[test]
+    fn a_pi_run_whose_last_reply_failed_is_an_error_though_pi_exits_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake_pi(dir.path(), "pi-err", &pi_step_stream("error"), 0);
+        let e = run_pi(dir.path(), "r1p1-test-err", &agent, false).err().expect("an error");
+        assert!(format!("{e:#}").contains("the agent reported an error: 500 internal error"), "{e:#}");
+        assert!(!e.is::<NoSession>(), "it started: {e:#}");
+        assert!(dir.path().join("r1p1-test-err.stream.jsonl").exists());
+    }
+
+    #[test]
+    fn a_pi_session_that_is_gone_is_no_session() {
+        // `pi --session <unknown>`: exit 1, nothing on stdout.
+        let dir = tempfile::tempdir().unwrap();
+        let agent = fake_pi(dir.path(), "pi-gone", "", 1);
+        let e = run_pi(dir.path(), "r1p2-implement", &agent, false).err().expect("an error");
+        assert!(e.is::<NoSession>(), "{e:#}");
+    }
+
+    #[test]
+    fn only_runs_whose_args_ask_for_it_get_the_pi_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = r#"{"type":"session","id":"s"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"@ARGS@ ro=@RO@"}],"stopReason":"stop"}}
+"#;
+        let mut agent = fake_pi(dir.path(), "pi-args", reply, 0);
+        let pi = &crate::config::Config::load(None).unwrap().agents["pi"];
+        (agent.args, agent.readonly_args) = (pi.args.clone(), pi.readonly_args.clone());
+        let gate = crate::config::home().join(".scarn/agents/pi-readonly.ts");
+
+        let build = run_pi(dir.path(), "r1p1-implement", &agent, false).unwrap();
+        assert!(build.report.starts_with("--mode json --exclude-tools mcp__raggamuffin__* ro="), "a build run uses args: {}", build.report);
+        assert!(!gate.exists(), "a run without {{pi_readonly}} writes no gate");
+
+        std::fs::create_dir_all(gate.parent().unwrap()).unwrap();
+        std::fs::write(&gate, "// edited by hand").unwrap();
+        let review = run_pi(dir.path(), "r1p1-review-pass", &agent, true).unwrap();
+        let want = format!("--mode json --tools read,grep,find,ls,bash --no-mcp -e {} ro=1", gate.display().to_string().replace('\\', "/"));
+        assert_eq!(review.report, want, "a read-only run uses readonly_args, the gate's path and SCARN_READONLY=1");
+        assert_eq!(std::fs::read_to_string(&gate).unwrap(), PI_READONLY, "the edited gate was rewritten");
     }
 
     #[test]

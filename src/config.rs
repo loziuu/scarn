@@ -73,6 +73,9 @@ pub enum OutputFormat {
     /// Claude Code's `--output-format stream-json --verbose`: live tool
     /// calls in the UI, the final `result` event is the report.
     ClaudeStreamJson,
+    /// pi's `--mode json`: live tool calls in the UI, the last assistant
+    /// message is the report.
+    PiJson,
 }
 
 /// Where an agent's usage comes from; the unit follows the source.
@@ -86,6 +89,9 @@ pub enum UsageSource {
     /// The file Copilot writes for `--usage-output-file {usage_file}`:
     /// AI credits and tokens.
     CopilotFile,
+    /// pi's `--mode json` stream, summed per message: USD (pi's own
+    /// estimate from its price table) and tokens.
+    PiStream,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +107,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub output: OutputFormat,
     /// How the agent reports usage. Unset: `claude-stream` for
-    /// `output = "claude-stream-json"`, else `none`.
+    /// `output = "claude-stream-json"`, `pi-stream` for `output = "pi-json"`,
+    /// else `none`.
     #[serde(default)]
     pub usage: Option<UsageSource>,
     /// Args put first to continue an earlier session, `{session_id}`
@@ -129,6 +136,7 @@ impl AgentConfig {
     pub fn usage_source(&self) -> UsageSource {
         self.usage.unwrap_or(match self.output {
             OutputFormat::ClaudeStreamJson => UsageSource::ClaudeStream,
+            OutputFormat::PiJson => UsageSource::PiStream,
             OutputFormat::Text => UsageSource::None,
         })
     }
@@ -505,6 +513,25 @@ fn presets() -> BTreeMap<String, AgentConfig> {
             env: BTreeMap::new(),
         },
     );
+    // pi (pi.dev), JSON mode, the prompt on stdin. Build steps keep pi's own
+    // default tools. Read-only runs get an allowlist of tools and scarn's
+    // bash gate (`{pi_readonly}`, see `agent::PI_READONLY`). raggamuffin's
+    // MCP tools are excluded: scarn does the retrieval itself.
+    m.insert(
+        "pi".into(),
+        AgentConfig {
+            command: "pi".into(),
+            args: s(&["--mode", "json", "--exclude-tools", "mcp__raggamuffin__*"]),
+            readonly_args: Some(s(&["--mode", "json", "--tools", "read,grep,find,ls,bash", "--no-mcp", "-e", "{pi_readonly}"])),
+            prompt_via: PromptVia::Stdin,
+            output: OutputFormat::PiJson,
+            usage: Some(UsageSource::PiStream),
+            resume: Some(s(&["--session", "{session_id}"])),
+            chat_args: vec![],
+            capabilities: vec![],
+            env: BTreeMap::new(),
+        },
+    );
     m
 }
 
@@ -814,6 +841,21 @@ mod tests {
         assert_eq!(p["codex"].usage_source(), UsageSource::None);
         assert_eq!(p["copilot"].usage_source(), UsageSource::CopilotFile);
         assert!(p["copilot"].args.iter().any(|a| a == "{usage_file}"));
+    }
+
+    #[test]
+    fn the_pi_preset_streams_json_and_resumes_by_session() {
+        let pi = &presets()["pi"];
+        assert_eq!(pi.command, "pi");
+        assert_eq!(pi.args, s(&["--mode", "json", "--exclude-tools", "mcp__raggamuffin__*"]));
+        assert_eq!(pi.readonly_args, Some(s(&["--mode", "json", "--tools", "read,grep,find,ls,bash", "--no-mcp", "-e", "{pi_readonly}"])));
+        assert_eq!((pi.prompt_via, pi.output, pi.usage_source()), (PromptVia::Stdin, OutputFormat::PiJson, UsageSource::PiStream));
+        assert_eq!(pi.resume, Some(s(&["--session", "{session_id}"])));
+        assert!(pi.chat_args.is_empty() && pi.capabilities.is_empty() && pi.env.is_empty());
+        let cfg = |s: &str| toml::from_str::<AgentConfig>(s);
+        assert_eq!(cfg("command = \"c\"\noutput = \"pi-json\"").unwrap().usage_source(), UsageSource::PiStream);
+        assert!(cfg("command = \"c\"\noutput = \"pi-jsonl\"").is_err());
+        assert!(cfg("command = \"c\"\nusage = \"pi\"").is_err());
     }
 
     #[test]

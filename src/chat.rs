@@ -2082,5 +2082,41 @@ mod tests {
         assert_eq!(v["autoMemoryDirectory"], "/w/chats/x\"y/memory");
         assert!(s.chat_args(&s.cfg.read().agents["codex"].clone()).is_empty());
     }
+
+    #[test]
+    fn a_pi_chat_continues_its_session_with_only_the_new_message() {
+        let _turn = agent::TEST_AGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session();
+        s.root = dir.path().to_path_buf();
+        s.dir = new_chat_dir(&s.root).unwrap();
+        s.turns.clear();
+        s.db = Some(Db::open_at(&dir.path().join("scarn.db")).unwrap());
+        let shared = Shared::default();
+        // pi's stream; the reply says which args pi was run with.
+        let stream = r#"{"type":"session","version":3,"id":"pi-sess-1","timestamp":"2026-12-11T12:00:00Z","cwd":"/r"}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"q"}]}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"args:@ARGS@"}],"stopReason":"stop","usage":{"input":10,"output":2,"cost":{"total":0.001}}}}
+{"type":"turn_end"}
+{"type":"agent_settled","aborted":false}
+"#;
+        let pi = agent::fake_pi(dir.path(), "pi", stream, 0);
+        assert_eq!(pi.resume, Some(vec!["--session".to_string(), "{session_id}".to_string()]));
+        s.cfg.update(|c| c.agents.insert("pi".into(), pi));
+        s.cfg.update(|c| c.use_agent("pi"));
+
+        s.say("how is pagination done?", &shared);
+        assert_eq!(s.turns.last().unwrap().text, "args:", "the first message starts a session");
+        assert_eq!(s.sessions.get("pi").map(String::as_str), Some("pi-sess-1"), "the header's id is kept");
+
+        s.say("and cursors?", &shared);
+        assert_eq!(s.turns.last().unwrap().text, "args:--session pi-sess-1");
+        let prompt = std::fs::read_to_string(s.dir.join("chat-2.prompt.md")).unwrap();
+        assert!(!prompt.contains("how is pagination done?") && prompt.ends_with("and cursors?"), "only the new message: {prompt}");
+        let first = std::fs::read_to_string(s.dir.join("chat-1.prompt.md")).unwrap();
+        assert!(first.trim_end().ends_with("how is pagination done?"), "{first}");
+        let stored = s.db.as_ref().unwrap().turns(s.chat_id.unwrap()).unwrap();
+        assert_eq!(stored[1].session_id.as_deref(), Some("pi-sess-1"));
+    }
 }
 

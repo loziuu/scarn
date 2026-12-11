@@ -14,7 +14,7 @@ tsconfig files), so none of them applies here.
 
 ### I1. The file is the built-in defaults, rendered the way `scarn config` renders them (decided by the user)
 `scarn init` writes `toml::to_string_pretty(&Config::builtin())`: the presets for
-`claude`, `codex` and `copilot`, `default_agent = "claude"`, `[kb]`, `[limits]` and
+`claude`, `codex`, `copilot` and `pi`, `default_agent = "claude"`, `[kb]`, `[limits]` and
 `[ui]` with their defaults. It's generated at run time from the same structs, so it
 can't drift from what scarn actually uses, and it's byte-for-byte what `scarn config`
 prints when there's no config file (checked by hand at 62e1a6f: that output loads back

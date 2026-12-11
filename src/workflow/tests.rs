@@ -887,10 +887,14 @@ fn escalation_offers_the_other_workflows() {
 /// Runs the small workflow with a resuming agent: test fails once, review
 /// has one fix, so implement runs three times.
 fn three_build_passes(h: &H) -> Engine {
+    three_build_passes_with(h, h.resuming_cfg())
+}
+
+fn three_build_passes_with(h: &H, cfg: Config) -> Engine {
     h.out("triage", json!({"workflow": "small"}))
         .out("test:area", json!({"code_failures": ["t1 fails"]}))
         .out("review:pass", json!({"fixes": [{"file": "a.rs", "problem": "p", "fix": "f"}]}));
-    let mut e = h.engine_with(h.resuming_cfg(), h.state());
+    let mut e = h.engine_with(cfg, h.state());
     e.run().unwrap();
     e
 }
@@ -936,6 +940,39 @@ fn a_lost_session_falls_back_to_a_fresh_one() {
     assert_eq!(h.resumed("implement"), vec![vec![], v(&["--resume", &first]), vec![]]);
     assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.contains("couldn't continue its earlier session")));
     assert_eq!(e.st.sessions["implement"].id, session_of(&h, ("implement", 2)));
+}
+
+/// `h`'s config with the built-in pi preset as its default agent (the
+/// runner is faked, so pi itself never runs).
+fn pi_cfg(h: &H) -> Config {
+    let mut cfg = h.cfg();
+    let pi = cfg.agents["pi"].clone();
+    cfg.agents.insert("fake".into(), pi);
+    cfg
+}
+
+#[test]
+fn a_pi_step_continues_its_session_and_review_runs_read_only() {
+    let h = H::new();
+    let e = three_build_passes_with(&h, pi_cfg(&h));
+    let first = session_of(&h, ("implement", 0));
+    let second = session_of(&h, ("implement", 1));
+    assert_eq!(h.resumed("implement"), vec![vec![], v(&["--session", &first]), v(&["--session", &second])]);
+    assert_eq!(e.st.sessions["implement"].id, session_of(&h, ("implement", 2)));
+    let ro = h.script.readonly.lock().unwrap().clone();
+    assert_eq!((ro["implement"], ro["review:pass"]), (false, true), "review gets pi's readonly_args, implement its args");
+}
+
+#[test]
+fn a_lost_pi_session_falls_back_to_a_fresh_one() {
+    let h = H::new();
+    h.out("triage", json!({"workflow": "small"})).out("test:area", json!({"code_failures": ["t1 fails"]}));
+    *h.script.lose_session.lock().unwrap() = true;
+    let mut e = h.engine_with(pi_cfg(&h), h.state());
+    assert!(matches!(e.run().unwrap(), Outcome::Done));
+    let first = session_of(&h, ("implement", 0));
+    assert_eq!(h.resumed("implement"), vec![vec![], v(&["--session", &first]), vec![]]);
+    assert!(h.script.warnings.lock().unwrap().iter().any(|w| w.contains("couldn't continue its earlier session")));
 }
 
 #[test]

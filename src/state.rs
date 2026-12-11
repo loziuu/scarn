@@ -509,6 +509,35 @@ mod tests {
     }
 
     #[test]
+    fn spent_adds_pi_streams_as_dollars_and_keeps_copilot_credits_apart() {
+        let root = tempfile::tempdir().unwrap();
+        let st = saved(root.path(), "pi-and-copilot");
+        let reports = st.dir().join("reports");
+        let reply = |cost: f64, output: u64| {
+            format!(r#"{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"ok"}}],"stopReason":"stop","usage":{{"input":100,"output":{output},"cacheRead":0,"cacheWrite":0,"cost":{{"total":{cost}}}}}}}}}"#)
+        };
+        // What `run_full` saves for pi: a session header, then its messages
+        // (with turn_end/agent_end repeating the last one).
+        let head = r#"{"type":"session","version":3,"id":"pi-1","timestamp":"2026-12-11T12:00:00Z","cwd":"/r"}"#;
+        let repeat = r#"{"type":"turn_end","message":{"role":"assistant","usage":{"input":100,"cost":{"total":0.15}}}}
+{"type":"agent_end","messages":[{"role":"assistant","usage":{"input":100,"cost":{"total":0.15}}}]}
+{"type":"agent_settled","aborted":false}"#;
+        std::fs::write(reports.join("r1p2-implement.stream.jsonl"), [head, &reply(0.1, 10), &reply(0.15, 20), repeat].join("\n")).unwrap();
+        std::fs::write(reports.join("r1p2-review.usage.json"), r#"{"totalNanoAiu":2000000000,"tokenDetails":{"output":{"tokenCount":7}}}"#).unwrap();
+        let u = st.spent();
+        assert!((u.cost - 0.75).abs() < 1e-9 && u.credits == 2.0, "{u:?}");
+        assert_eq!(u.tokens(), 1100 + 230 + 7);
+        // pi resumed the same session: its stream holds only the new messages.
+        std::fs::write(reports.join("r1p3-implement.stream.jsonl"), [head, &reply(0.05, 5)].join("\n")).unwrap();
+        let u = st.spent();
+        assert!((u.cost - 0.8).abs() < 1e-9, "{u:?}");
+        assert_eq!(u.tokens(), 1100 + 230 + 7 + 105);
+        assert_eq!(crate::ui::money(&u), "$0.80 + 2.0 AIC");
+        let rows = crate::report::work_rows(&[(st.clone(), u)]);
+        assert!(rows[0].contains("$0.80 + 2.0 AIC"), "scarn list: {rows:?}");
+    }
+
+    #[test]
     fn rename_moves_the_work_and_its_paths() {
         let root = tempfile::tempdir().unwrap();
         let mut st = saved(root.path(), "fix-it");

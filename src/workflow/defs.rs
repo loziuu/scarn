@@ -658,6 +658,18 @@ pub fn check(cfg: &Config, layers: &Layers) -> Vec<Problem> {
         if a.usage_source() == crate::config::UsageSource::CopilotFile && !a.args.iter().chain(a.readonly_args.iter().flatten()).any(|x| x.contains("{usage_file}")) {
             out.push(Problem { file: "config [agents]".into(), message: format!("agent `{name}` has `usage = \"copilot-file\"` but no `{{usage_file}}` in its args, so it reports no usage") });
         }
+        // A stream usage source reads the stream of its own output format.
+        use crate::config::{OutputFormat, UsageSource};
+        let needs = match a.usage_source() {
+            UsageSource::ClaudeStream => Some(OutputFormat::ClaudeStreamJson),
+            UsageSource::PiStream => Some(OutputFormat::PiJson),
+            UsageSource::None | UsageSource::CopilotFile => None,
+        };
+        if needs.is_some_and(|o| o != a.output) {
+            let word = |v: serde_json::Result<serde_json::Value>| v.ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            let (usage, output) = (word(serde_json::to_value(a.usage_source())), word(serde_json::to_value(a.output)));
+            out.push(Problem { file: "config [agents]".into(), message: format!("agent `{name}` has `usage = \"{usage}\"` but `output = \"{output}\"`, so it reports no usage") });
+        }
     }
     if !agent_ok(&cfg.default_agent) {
         out.push(Problem { file: "config".into(), message: format!("`default_agent = \"{}\"` isn't configured in [agents]", cfg.default_agent) });
@@ -1073,5 +1085,19 @@ mod tests {
         c.agents.get_mut("copilot").unwrap().args.retain(|a| a != "{usage_file}");
         let problems = check(&c, &Layers::default());
         assert!(problems.iter().any(|p| p.message.contains("agent `copilot`") && p.message.contains("{usage_file}")), "{problems:?}");
+    }
+
+    #[test]
+    fn check_flags_a_stream_usage_source_without_its_stream() {
+        use crate::config::{OutputFormat, UsageSource};
+        let mut c = cfg();
+        c.agents.get_mut("pi").unwrap().output = OutputFormat::Text;
+        let claude = c.agents.get_mut("claude").unwrap();
+        claude.output = OutputFormat::PiJson;
+        claude.usage = Some(UsageSource::ClaudeStream);
+        let problems: Vec<String> = check(&c, &Layers::default()).into_iter().map(|p| p.message).collect();
+        assert!(problems.contains(&"agent `pi` has `usage = \"pi-stream\"` but `output = \"text\"`, so it reports no usage".to_string()), "{problems:?}");
+        assert!(problems.contains(&"agent `claude` has `usage = \"claude-stream\"` but `output = \"pi-json\"`, so it reports no usage".to_string()), "{problems:?}");
+        assert_eq!(problems.len(), 2, "{problems:?}");
     }
 }

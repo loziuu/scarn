@@ -21,11 +21,17 @@ default_agent = "claude"
 # Override a preset or add any CLI. The prompt goes in via stdin (default),
 # as an argument ("arg": `{prompt}` in args) or as a file ("file": `{prompt_file}`).
 # `{cwd}` (the run directory) and `{config_dir}` (scarn's config directory) and `{scarn_dir}` (`~/.scarn`, where work and chats live) also expand in args.
+# `{pi_readonly}` expands to scarn's read-only bash gate for pi, which scarn writes to
+# `~/.scarn/agents/pi-readonly.ts` only when an arg mentions it.
 # The agent's stdout must end with the step's ```json result block.
+# `output` is "text" (the default: stdout is the report), "claude-stream-json" (Claude's
+# `--output-format stream-json`) or "pi-json" (pi's `--mode json`).
 # `resume` (args put first, `{session_id}` filled in) lets the chat continue the
 # agent's own session instead of replaying the conversation each turn.
 # `usage` says where the agent's spend comes from, and so its unit: "claude-stream"
-# (USD, from the stream; the default with output = "claude-stream-json"), "copilot-file"
+# (USD, from the stream; the default with output = "claude-stream-json"), "pi-stream"
+# (USD and tokens summed over pi's messages; the default with output = "pi-json"; the $
+# is pi's own estimate from its price table), "copilot-file"
 # (AI credits, AIC, from the file `--usage-output-file {usage_file}` makes Copilot write;
 # `{usage_file}` expands only then, to `<report>.usage.json` beside the report) or
 # "none" (the default otherwise). Works mixing agents show both: `$0.42 + 12.4 AIC`.
@@ -54,6 +60,17 @@ capabilities = []   # add "browser" for firedrill
 # args = ["-p", "{prompt}", "--allow-all-tools", "--add-dir", "{cwd}", "--add-dir", "{config_dir}", "--add-dir", "{scarn_dir}", "--usage-output-file", "{usage_file}"]
 # prompt_via = "arg"
 # usage = "copilot-file"
+
+# [agents.pi]
+# command = "pi"            # "pi.cmd" on Windows
+# # raggamuffin's MCP tools are excluded, as for Claude. Add "--model", "<id>" to pick a model.
+# args = ["--mode", "json", "--exclude-tools", "mcp__raggamuffin__*"]
+# # Read-only: only these tools, no MCP, and scarn's bash gate (git, scarn tools/kb/mem, cd,
+# # read-only filters). A guard against mistakes, not a sandbox.
+# readonly_args = ["--mode", "json", "--tools", "read,grep,find,ls,bash", "--no-mcp", "-e", "{pi_readonly}"]
+# output = "pi-json"
+# usage = "pi-stream"
+# resume = ["--session", "{session_id}"]
 
 # [agents.aider]
 # command = "aider"

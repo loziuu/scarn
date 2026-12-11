@@ -132,6 +132,32 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_pi_stream_shows_the_lines_it_showed_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = dir.path().join("reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let jsonl = [
+            r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-12-11T12:00:00Z","cwd":"/r"}"#,
+            r#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"Look"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Looking.\nAt the tests."}],"stopReason":"toolUse"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"ls -la"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"c1","toolName":"bash","result":{"content":[{"type":"text","text":"exit 2"}]},"isError":true}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant"}}"#,
+            r#"{"type":"agent_end","messages":[]}"#,
+            r#"{"type":"agent_settled","aborted":false}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(reports.join("r1p1-implement.stream.jsonl"), &jsonl).unwrap();
+        std::fs::write(reports.join("r1p1-implement.md"), "done\n").unwrap();
+        let live = ["↳ session started", "Looking.", "At the tests.", "⚙ bash ls -la", "↳ error: exit 2", "done", "■ done after 2 turns"];
+        assert_eq!(output(dir.path(), "r1p1-implement", ToolCalls::All).unwrap(), live);
+        assert_eq!(output(dir.path(), "r1p1-implement", ToolCalls::None).unwrap(), ["Looking.", "At the tests.", "done", "■ done after 2 turns"]);
+    }
+
+    #[test]
     fn a_long_report_keeps_its_last_lines() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("reports")).unwrap();
