@@ -405,6 +405,130 @@ impl UiConfig {
     }
 }
 
+/// How scarn reads the transcriber's stdout (docs/speech-input.md S10).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeechOutput {
+    /// Each line is the whole transcript so far and replaces the box; the
+    /// last line is the result.
+    #[default]
+    Stream,
+    /// All of stdout, once the transcriber exits, joined into one line.
+    Whole,
+}
+
+/// `[speech]`: the commands that record and transcribe for the dashboard's
+/// record key (docs/speech-input.md). Without it, speech input is off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechConfig {
+    #[serde(default = "default_speech_key")]
+    pub key: String,
+    #[serde(default)]
+    pub output: SpeechOutput,
+    /// Writes the microphone to `{wav}` and stops on its own. Unset: the
+    /// transcriber records too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<Vec<String>>,
+    pub transcribe: Vec<String>,
+}
+
+fn default_speech_key() -> String {
+    "ctrl-r".into()
+}
+
+/// The record key, parsed from `[speech] key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordKey {
+    pub code: crossterm::event::KeyCode,
+    pub mods: crossterm::event::KeyModifiers,
+    /// For hints: `Ctrl-R`.
+    pub label: String,
+}
+
+impl Default for RecordKey {
+    fn default() -> Self {
+        parse_key(&default_speech_key()).expect("the default key parses")
+    }
+}
+
+impl RecordKey {
+    /// Whether `k` is this key. Shift is ignored: some terminals add it to
+    /// an Alt or Ctrl letter typed with Caps Lock on.
+    pub fn matches(&self, k: &crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let code = match k.code {
+            KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+            c => c,
+        };
+        code == self.code && k.modifiers.difference(KeyModifiers::SHIFT) == self.mods
+    }
+}
+
+/// `ctrl-<letter>`, `alt-<letter>`, `ctrl-alt-<letter>` or `f1`–`f12`,
+/// any case (S20). Keys scarn already uses, and the Ctrl letters terminals
+/// send as Backspace, Tab and Enter, are refused, as is a plain letter,
+/// which would no longer type.
+fn parse_key(key: &str) -> Result<RecordKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    const FORMS: &str = "use ctrl-<letter>, alt-<letter>, ctrl-alt-<letter> or f1–f12";
+    let lower = key.trim().to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+        && (1..=12).contains(&n)
+    {
+        return Ok(RecordKey { code: KeyCode::F(n), mods: KeyModifiers::NONE, label: format!("F{n}") });
+    }
+    let letter = |s: &str| {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => Some(c),
+            _ => None,
+        }
+    };
+    if letter(&lower).is_some() {
+        bail!("[speech] key = \"{key}\": a plain letter would no longer type; {FORMS}");
+    }
+    let (mods, label, rest) = if let Some(l) = lower.strip_prefix("ctrl-alt-") {
+        (KeyModifiers::CONTROL | KeyModifiers::ALT, "Ctrl-Alt-", l)
+    } else if let Some(l) = lower.strip_prefix("ctrl-") {
+        (KeyModifiers::CONTROL, "Ctrl-", l)
+    } else if let Some(l) = lower.strip_prefix("alt-") {
+        (KeyModifiers::ALT, "Alt-", l)
+    } else {
+        bail!("[speech] key = \"{key}\" isn't a key scarn knows; {FORMS}")
+    };
+    let Some(c) = letter(rest) else { bail!("[speech] key = \"{key}\" isn't a key scarn knows; {FORMS}") };
+    if mods == KeyModifiers::CONTROL && "ctws".contains(c) {
+        bail!("[speech] key = \"{key}\" is taken: scarn uses Ctrl-C, Ctrl-T, Ctrl-W and Ctrl-S");
+    }
+    if mods == KeyModifiers::CONTROL && "hijm".contains(c) {
+        bail!("[speech] key = \"{key}\": many terminals send Ctrl-H, Ctrl-I, Ctrl-J and Ctrl-M as Backspace, Tab and Enter");
+    }
+    Ok(RecordKey { code: KeyCode::Char(c), mods, label: format!("{label}{}", c.to_ascii_uppercase()) })
+}
+
+impl SpeechConfig {
+    pub fn record_key(&self) -> Result<RecordKey> {
+        parse_key(&self.key)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let has_wav = |argv: &[String]| argv.iter().any(|a| a.contains("{wav}"));
+        if self.transcribe.is_empty() {
+            bail!("[speech] transcribe is empty: it needs a program to run");
+        }
+        match &self.record {
+            Some(r) if r.is_empty() => bail!("[speech] record is empty: it needs a program to run (or leave record out)"),
+            Some(r) if !has_wav(r) => bail!("[speech] record has no {{wav}}: it must write the recording there"),
+            Some(_) if !has_wav(&self.transcribe) => bail!("[speech] transcribe has no {{wav}}: with record set, it must read the recording from there"),
+            None if has_wav(&self.transcribe) => bail!("[speech] transcribe has {{wav}} but there is no record command to write it"),
+            _ => {}
+        }
+        self.record_key()?;
+        Ok(())
+    }
+}
+
 /// Merges `over` into `base` key by key, tables recursively.
 fn deep_merge(base: &mut toml::Value, over: toml::Value) {
     match (base, over) {
@@ -433,6 +557,7 @@ struct FileConfig {
     profile: Option<String>,
     /// Kept raw here: merged key by key across layers, then parsed.
     ui: Option<toml::Value>,
+    speech: Option<SpeechConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -445,6 +570,9 @@ pub struct Config {
     /// Project profile path, relative to the git root.
     pub profile: Option<String>,
     pub ui: UiConfig,
+    /// None: speech input is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech: Option<SpeechConfig>,
     #[serde(skip)]
     pub loaded_from: Vec<PathBuf>,
 }
@@ -693,6 +821,7 @@ impl Config {
             limits: Limits::default(),
             profile: None,
             ui: UiConfig::default(),
+            speech: None,
             loaded_from: vec![],
         }
     }
@@ -734,11 +863,19 @@ impl Config {
             if let Some(u) = fc.ui {
                 deep_merge(&mut ui, u);
             }
+            // Wholesale: a recorder from one file and a transcriber from
+            // another would be a setup nobody wrote (S18).
+            if fc.speech.is_some() {
+                cfg.speech = fc.speech;
+            }
             cfg.loaded_from.push(f.clone());
         }
         cfg.ui = ui.try_into().context("parsing [ui]")?;
         cfg.ui.validate()?;
         cfg.kb.validate()?;
+        if let Some(s) = &cfg.speech {
+            s.validate()?;
+        }
         Ok(cfg)
     }
 
@@ -1051,6 +1188,88 @@ mod tests {
         assert!(text.contains("# mine") && text.contains("top_k = 3 # few") && text.contains("enabled = false"), "{text}");
         set_project_kb(root, true).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\ndefault_agent = \"codex\"\n\n[kb]\ntop_k = 3 # few\n");
+    }
+
+    /// `Config::load_files` on one file holding `text`: the config, or the
+    /// whole error chain.
+    fn load_one(text: &str) -> Result<Config, String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("config.toml");
+        std::fs::write(&f, text).unwrap();
+        Config::load_files(&[f]).map_err(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn speech_loads_and_is_off_without_it() {
+        assert!(load_one("").unwrap().speech.is_none());
+        assert!(!default_toml().unwrap().contains("speech"), "scarn init writes no [speech]");
+        let cfg = load_one("[speech]\ntranscribe = [\"whisper-stream\"]\n").unwrap();
+        let sp = cfg.speech.unwrap();
+        assert_eq!((sp.key.as_str(), sp.output, sp.record, sp.transcribe), ("ctrl-r", SpeechOutput::Stream, None, vec!["whisper-stream".to_string()]));
+        let cfg = load_one("[speech]\nkey = \"F5\"\noutput = \"whole\"\nrecord = [\"sox\", \"-d\", \"{wav}\"]\ntranscribe = [\"whisper-cli\", \"-f\", \"{wav}\"]\n").unwrap();
+        let sp = cfg.speech.unwrap();
+        assert_eq!(sp.record_key().unwrap().label, "F5");
+        assert_eq!((sp.output, sp.record.unwrap()), (SpeechOutput::Whole, s(&["sox", "-d", "{wav}"])));
+    }
+
+    #[test]
+    fn bad_speech_settings_are_refused_naming_the_key() {
+        let batch = "record = [\"sox\", \"{wav}\"]\ntranscribe = [\"w\", \"{wav}\"]";
+        let cases = [
+            ("record = [\"sox\", \"{wav}\"]", "transcribe"),
+            ("transcribe = []", "transcribe"),
+            ("record = []\ntranscribe = [\"w\", \"{wav}\"]", "record"),
+            ("output = \"lines\"\ntranscribe = [\"w\"]", "output"),
+            ("transcribe = [\"w\"]\nlanguage = \"en\"", "language"),
+            ("record = [\"sox\", \"out.wav\"]\ntranscribe = [\"w\", \"{wav}\"]", "record"),
+            ("record = [\"sox\", \"{wav}\"]\ntranscribe = [\"w\", \"out.wav\"]", "transcribe"),
+            ("transcribe = [\"w\", \"-f\", \"{wav}\"]", "transcribe"),
+            ("key = \"hyper-r\"\ntranscribe = [\"w\"]", "key"),
+            ("key = \"f13\"\ntranscribe = [\"w\"]", "key"),
+            ("key = \"ctrl-rr\"\ntranscribe = [\"w\"]", "key"),
+        ];
+        // serde's own errors name the key through TOML's snippet of the line.
+        for (body, key) in cases {
+            let err = load_one(&format!("[speech]\n{body}\n")).unwrap_err();
+            assert!(err.contains(key), "{body:?}: {err}");
+        }
+        for taken in ["ctrl-c", "ctrl-t", "ctrl-w", "ctrl-s", "ctrl-h", "ctrl-i", "ctrl-j", "ctrl-m", "CTRL-C", "r", "R"] {
+            let err = load_one(&format!("[speech]\nkey = \"{taken}\"\n{batch}\n")).unwrap_err();
+            assert!(err.contains("[speech] key") && err.contains(taken), "{taken}: {err}");
+        }
+    }
+
+    #[test]
+    fn record_keys_parse_in_any_case() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |k: &str| parse_key(k).unwrap();
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        assert_eq!(key("ctrl-r"), RecordKey { code: KeyCode::Char('r'), mods: ctrl, label: "Ctrl-R".into() });
+        assert_eq!(key("Ctrl-R"), key("ctrl-r"));
+        assert_eq!(key("alt-v"), RecordKey { code: KeyCode::Char('v'), mods: alt, label: "Alt-V".into() });
+        assert_eq!(key("CTRL-ALT-V"), RecordKey { code: KeyCode::Char('v'), mods: ctrl | alt, label: "Ctrl-Alt-V".into() });
+        assert_eq!(key("f5"), RecordKey { code: KeyCode::F(5), mods: KeyModifiers::NONE, label: "F5".into() });
+        assert_eq!(RecordKey::default(), key("ctrl-r"));
+        let r = key("ctrl-r");
+        assert!(r.matches(&KeyEvent::new(KeyCode::Char('r'), ctrl)));
+        assert!(r.matches(&KeyEvent::new(KeyCode::Char('R'), ctrl | KeyModifiers::SHIFT)));
+        assert!(!r.matches(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)), "a plain r still types");
+        assert!(!r.matches(&KeyEvent::new(KeyCode::Char('r'), ctrl | alt)));
+        assert!(key("f5").matches(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn a_later_speech_replaces_the_earlier_one_wholesale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user.toml");
+        let repo = tmp.path().join("repo.toml");
+        std::fs::write(&user, "[speech]\nkey = \"alt-v\"\noutput = \"whole\"\nrecord = [\"sox\", \"{wav}\"]\ntranscribe = [\"w\", \"{wav}\"]\n").unwrap();
+        std::fs::write(&repo, "[speech]\ntranscribe = [\"whisper-stream\"]\n").unwrap();
+        let s = Config::load_files(&[user.clone(), repo.clone()]).unwrap().speech.unwrap();
+        assert_eq!((s.key.as_str(), s.output, s.record, s.transcribe), ("ctrl-r", SpeechOutput::Stream, None, vec!["whisper-stream".to_string()]));
+        // A layer without [speech] leaves the earlier one.
+        std::fs::write(&repo, "default_agent = \"codex\"\n").unwrap();
+        assert_eq!(Config::load_files(&[user, repo]).unwrap().speech.unwrap().key, "alt-v");
     }
 
     #[test]

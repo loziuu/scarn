@@ -144,8 +144,9 @@ pub fn stop(kind: Kind) {
 
 /// Ends the agent and its children (Bash tools, `cargo test`): a child
 /// left alive would hold the agent's stdout open, and `run_full` would wait
-/// for it. Failures are ignored; the process may be gone already.
-fn stop_tree(pid: u32) {
+/// for it. Failures are ignored; the process may be gone already. Speech
+/// input stops its recorder and transcriber here too.
+pub(crate) fn stop_tree(pid: u32) {
     let mut cmd = stop_command(pid, cfg!(windows));
     // `taskkill /T` ends the tree itself.
     if !cfg!(windows) {

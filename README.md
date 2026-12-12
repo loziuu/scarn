@@ -85,6 +85,18 @@ and on the last line `↓`, recall the prompts sent before in this session, the 
 shell does (`↓` past the newest gives back what you were typing); `PgUp`/`PgDn`, `End`
 and the wheel scroll the conversation.
 
+**Speech input.** With a `[speech]` section in the config (see *Configuration*),
+`Ctrl-R` (or the `key` you set) in the dashboard chat's Message box records you, turns
+the recording into text and puts it in the box, replacing what was there. It never
+sends: read it, fix a misheard word and press `Enter`. While it runs, the box's title
+says `● recording` or `… transcribing` and the box can't be edited; `Ctrl-R` again
+stops the recording and keeps what was said, and `Esc` cancels and leaves the box empty
+(in the chat pane, that `Esc` doesn't close the pane). Text you had typed goes to the
+prompt history first, so `↑` brings it back. Failures and "Nothing was heard." show in
+the conversation. Without `[speech]`, `Ctrl-R` says how to turn it on. It works only
+in the chat view and the chat pane, not in the workflow thread, dialogs or
+`--ui simple`.
+
 **Agent memory.** An agent can keep its own memory, outside what scarn sends it.
 Claude Code's auto memory is one example. An agent's `chat_args` are added to every
 chat turn, with `{chat_dir}` replaced by the conversation's directory. Claude's preset
@@ -476,6 +488,39 @@ as incomplete. Missing or unreadable usage never fails a run. `scarn doctor` fla
 its stream (`usage = "pi-stream"` without `output = "pi-json"`, `usage = "claude-stream"`
 without `output = "claude-stream-json"`).
 
+**Speech input** is set in `[speech]`; without it, it's off. scarn records nothing
+itself: it runs your commands, as argv lists without a shell.
+
+```toml
+[speech]
+key = "ctrl-r"        # ctrl-<letter>, alt-<letter>, ctrl-alt-<letter> or f1–f12
+output = "whole"      # "stream" (default) or "whole"
+record = ["sox", "-q", "-d", "-r", "16000", "-c", "1", "-b", "16", "{wav}",
+          "silence", "1", "0.1", "1%", "1", "2.0", "1%"]
+transcribe = ["whisper-cli", "-m", "/path/to/ggml-base.en.bin", "-f", "{wav}", "-nt", "-np"]
+```
+
+- `record` (optional) writes the microphone to `{wav}`, a fresh
+  `scarn-speech-<pid>-<n>.wav` in the temp directory, and should stop by itself (on
+  silence, or a time limit like ffmpeg's `-t 30`). `Ctrl-R` stops it early; then
+  `transcribe` runs on `{wav}` and prints the text. It gets 120 s.
+- Without `record`, `transcribe` records and transcribes by itself (a streaming tool,
+  or a wrapper script such as `ffmpeg … | transcriber`) and has no time limit; `Ctrl-R`
+  stops it and keeps the text so far.
+- `output = "stream"`: each stdout line is the whole transcript so far and replaces the
+  box. `output = "whole"`: all of stdout, once the command exits, joined into one line.
+  `whisper-cli` prints one line per segment, so it needs `"whole"`.
+- Lines that are only a marker like `[BLANK_AUDIO]` are dropped, and the text is trimmed.
+- The WAV is deleted after every run; leftovers older than 5 minutes (after a crash)
+  are deleted when the next recording starts.
+- The config is checked when scarn starts: a missing or empty `transcribe`, an empty
+  `record`, `{wav}` where nothing writes it or nothing reads it, an unknown `output` or
+  key, and a key scarn already uses (`ctrl-c`, `ctrl-t`, `ctrl-w`, `ctrl-s`, and
+  `ctrl-h/i/j/m`, which terminals send as Backspace, Tab and Enter) are refused.
+- A `[speech]` in the repo's config replaces the global one wholesale.
+
+`scarn.example.toml` has a recorder for macOS (sox), Linux and Windows (ffmpeg).
+
 ## Windows
 
 Windows support is best effort: scarn is built to compile there, keeps its work
@@ -492,7 +537,9 @@ under `%USERPROFILE%\.scarn` when `HOME` isn't set, and stops agents with
   in the config, e.g. `command = "claude.exe"`, `command = "codex.cmd"` or
   `command = "pi.cmd"` (plain `pi` finds pi's POSIX launcher, which Windows can't run).
 - Some tests run a Unix `true` command as a stand-in agent, so `cargo test`
-  doesn't fully pass on Windows.
+  doesn't fully pass on Windows. The speech input tests use `sh` the same way.
+- Speech input's recorder examples in `scarn.example.toml` (ffmpeg with `dshow`) are
+  untested on Windows, and so is stopping a recording there (`taskkill /T /F`).
 
 ## Not yet ported from the skill
 

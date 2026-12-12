@@ -29,8 +29,9 @@ use ratatui::Frame;
 
 use super::{Frontend, Paused, history, strip_ansi};
 use crate::agent::{Kind, Usage, is_chat, kind};
-use crate::config::{DashboardConfig, ToolCalls};
+use crate::config::{DashboardConfig, RecordKey, SpeechConfig, ToolCalls};
 use crate::results::Ask;
+use crate::speech;
 use crate::state::{Pos, State};
 use crate::thread::{CardKind, How, Round, RoundKind, Thread, ThreadEvent, Who};
 use crate::workflow::defs;
@@ -75,6 +76,9 @@ enum Msg {
     Thread(Box<Thread>),
     /// A terminal event (key, mouse, resize), from [`forward_input`].
     Input(std::io::Result<Event>),
+    /// What speech run `run` did; a run that is no longer `App::speech`'s
+    /// is dropped (S22).
+    Speech { run: u64, event: speech::Event },
 }
 
 pub struct Dashboard {
@@ -175,7 +179,7 @@ fn forward_input(tx: Sender<Msg>, stop: Arc<AtomicBool>) -> std::io::Result<Join
 }
 
 impl Dashboard {
-    pub fn start(cfg: DashboardConfig) -> Result<Dashboard> {
+    pub fn start(cfg: DashboardConfig, speech: Option<SpeechConfig>) -> Result<Dashboard> {
         let (tx, rx) = mpsc::channel();
         let (chat_tx, inbox) = mpsc::channel();
         let (thread_tx, thread_inbox) = mpsc::channel();
@@ -185,11 +189,14 @@ impl Dashboard {
         let mouse = cfg.mouse;
         terminal_modes(true, mouse);
         let input_tx = tx.clone();
+        let app_tx = tx.clone();
         let thread = std::thread::Builder::new().name("dashboard".into()).spawn(move || {
             let stop = Arc::new(AtomicBool::new(false));
             let r = forward_input(input_tx, stop.clone()).map_err(anyhow::Error::from).and_then(|reader| {
                 let mut app = App::new(cfg, chat_tx);
                 app.thread_tx = thread_tx;
+                app.tx = app_tx;
+                app.set_speech(speech.as_ref());
                 let r = app.run(terminal, rx);
                 // The reader must be done before the terminal goes back to
                 // the shell, or it would swallow the shell's keystrokes.
@@ -563,6 +570,41 @@ struct App {
     settling: Vec<(String, usize)>,
     /// A message was sent and its reply hasn't come yet.
     said: bool,
+    /// What the record key runs; None when speech input is off.
+    speech_spec: Option<speech::Spec>,
+    /// `[speech] key`, else the default, so the key can say speech is off.
+    record_key: RecordKey,
+    /// The speech run in progress (docs/speech-input.md).
+    speech: Option<Speaking>,
+    /// The last speech run's number.
+    speech_runs: u64,
+    /// The app's own channel: speech runs send their events here.
+    tx: Sender<Msg>,
+}
+
+/// Where a speech run is, for the Message box's title and keys.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    /// The recorder, or a one-command transcriber: the record key stops it.
+    Recording,
+    /// A batch transcriber: only `Esc` stops it.
+    Transcribing,
+}
+
+struct Speaking {
+    run: u64,
+    phase: Phase,
+    handle: speech::Run,
+}
+
+/// The dashboard ending any other way than the quit confirmation (which
+/// exits the process and cancels first) drops the app, and must not leave a
+/// recorder running or a WAV behind (S23). Cancelling a finished run does
+/// nothing.
+impl Drop for Speaking {
+    fn drop(&mut self) {
+        self.handle.cancel();
+    }
 }
 
 impl App {
@@ -626,7 +668,19 @@ impl App {
             thread_edit: None,
             settling: vec![],
             said: false,
+            speech_spec: None,
+            record_key: RecordKey::default(),
+            speech: None,
+            speech_runs: 0,
+            // `Dashboard::start` connects it to the app's loop.
+            tx: mpsc::channel().0,
         }
+    }
+
+    /// Turns speech input on with `[speech]` (checked when it loaded).
+    fn set_speech(&mut self, cfg: Option<&SpeechConfig>) {
+        self.speech_spec = cfg.map(speech::Spec::new);
+        self.record_key = cfg.and_then(|s| s.record_key().ok()).unwrap_or_default();
     }
 
     fn run(&mut self, mut term: DefaultTerminal, rx: Receiver<Msg>) -> Result<()> {
@@ -826,6 +880,81 @@ impl App {
                     self.input(e)
                 }
             }
+            Msg::Speech { run, event } => self.speech_event(run, event),
+        }
+    }
+
+    /// A system line in the conversation, where the user is looking.
+    fn chat_note(&mut self, text: impl Into<String>) {
+        self.msg(Msg::Chat { role: "system".into(), who: "scarn".into(), text: text.into() });
+    }
+
+    // ---------------------------------------------------------------- speech
+
+    /// The record key in the chat: start a run, or stop the recording and
+    /// keep its text (S12). During batch transcription it does nothing.
+    fn record(&mut self) {
+        if let Some(s) = &self.speech {
+            if s.phase == Phase::Recording {
+                s.handle.stop();
+            }
+            return;
+        }
+        let Some(spec) = self.speech_spec.clone() else {
+            return self.chat_note("Speech input is off. Add a [speech] section with a transcribe command to your config (examples in scarn.example.toml).");
+        };
+        // What the user typed goes to the history (S14, S26): during a walk
+        // that's the draft `recall` saved, not the recalled prompt.
+        let draft = match self.recall.take() {
+            Some((_, draft, _)) => draft,
+            None => std::mem::take(&mut self.input),
+        };
+        if !draft.trim().is_empty() && self.sent.last() != Some(&draft) {
+            self.sent.push(draft);
+        }
+        self.set_input(String::new(), 0);
+        self.speech_runs += 1;
+        let run = self.speech_runs;
+        let tx = self.tx.clone();
+        let handle = speech::Run::start(spec, run, move |event| {
+            let _ = tx.send(Msg::Speech { run, event });
+        });
+        self.speech = Some(Speaking { run, phase: Phase::Recording, handle });
+    }
+
+    /// `Esc` while speech runs: kill it and leave the box empty (S15).
+    fn cancel_speech(&mut self) {
+        // Dropping the run cancels it.
+        if self.speech.take().is_some() {
+            self.set_input(String::new(), 0);
+        }
+    }
+
+    fn speech_event(&mut self, run: u64, event: speech::Event) {
+        let Some(s) = self.speech.as_mut().filter(|s| s.run == run) else { return };
+        match event {
+            speech::Event::Transcribing => s.phase = Phase::Transcribing,
+            speech::Event::Text(text) => {
+                let end = text.chars().count();
+                self.set_input(text, end);
+            }
+            speech::Event::Done(result) => {
+                self.speech = None;
+                match result {
+                    Ok(text) if !text.is_empty() => {
+                        let end = text.chars().count();
+                        self.set_input(text, end);
+                    }
+                    Ok(_) => {
+                        self.set_input(String::new(), 0);
+                        self.chat_note("Nothing was heard.");
+                    }
+                    Err(warning) => {
+                        self.set_input(String::new(), 0);
+                        self.chat_note(warning);
+                    }
+                }
+            }
         }
     }
 
@@ -893,6 +1022,7 @@ impl App {
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::QuitConfirm => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
+                    self.cancel_speech();
                     crate::agent::kill_all();
                     terminal_modes(false, self.cfg.mouse);
                     ratatui::restore();
@@ -929,6 +1059,13 @@ impl App {
                     return self.toggle_thread();
                 }
                 let workflow = self.view == View::Workflow && !self.chat_open;
+                // Only the chat's Message box has speech input (S13).
+                if self.record_key.matches(&k) {
+                    if !workflow {
+                        self.record();
+                    }
+                    return;
+                }
                 if workflow && self.focus == Focus::Thread {
                     return self.thread_key(k);
                 }
@@ -970,7 +1107,7 @@ impl App {
                 let workflow = self.view == View::Workflow && !self.chat_open;
                 if workflow && self.focus == Focus::Thread {
                     self.thread_draft.push_str(&text);
-                } else if self.view == View::Chat || self.chat_open {
+                } else if (self.view == View::Chat || self.chat_open) && self.speech.is_none() {
                     self.recall = None;
                     self.cursor = self.cursor.min(self.input.chars().count());
                     self.input.insert_str(char_byte(&self.input, self.cursor), &text);
@@ -983,6 +1120,16 @@ impl App {
 
     fn chat_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // While speech runs the box is read-only (S26): Esc cancels, and
+        // only switching and scrolling still work.
+        if self.speech.is_some() {
+            match k.code {
+                KeyCode::Esc => return self.cancel_speech(),
+                KeyCode::Char('w' | 's') if ctrl => {}
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::End => {}
+                _ => return,
+            }
+        }
         // A stale cursor never points past the end.
         self.cursor = self.cursor.min(self.input.chars().count());
         if !matches!(k.code, KeyCode::Up | KeyCode::Down) {
@@ -1020,7 +1167,7 @@ impl App {
                 self.msg(Msg::Chat { role: "user".into(), who: "you".into(), text });
                 self.set_input(String::new(), 0);
             }
-            KeyCode::Backspace if ctrl => self.delete(word_left(&self.input, self.cursor), self.cursor),
+            _ if is_word_backspace(&k) => self.delete(word_left(&self.input, self.cursor), self.cursor),
             KeyCode::Backspace => self.delete(self.cursor.saturating_sub(1), self.cursor),
             KeyCode::Delete => self.delete(self.cursor, self.cursor + 1),
             KeyCode::Char(c) if !ctrl => self.insert(c),
@@ -1258,7 +1405,7 @@ impl App {
             KeyCode::Enter => self.thread_enter(),
             KeyCode::Tab => self.next_card(true),
             KeyCode::BackTab => self.next_card(false),
-            KeyCode::Backspace if ctrl => pop_word(&mut self.thread_draft),
+            _ if is_word_backspace(&k) => pop_word(&mut self.thread_draft),
             KeyCode::Backspace => {
                 self.thread_draft.pop();
             }
@@ -2403,14 +2550,18 @@ impl App {
         f.render_widget(Paragraph::new(rows), Rect { y: inner.y + pad, height: inner.height - pad, ..inner });
         scrollbar(f, border_column(conv, inner), total, top, self.accent, true);
 
-        let hint = match busy {
-            Some(a) => format!(" {} is answering… ", a.agent),
-            None => " Enter send · Shift-Enter new line · /help ".to_string(),
+        let key = &self.record_key.label;
+        let (title, hint) = match (self.speech.as_ref().map(|s| s.phase), busy) {
+            (Some(Phase::Recording), _) => (" Message · ● recording ", format!(" {key} stop · Esc cancel ")),
+            (Some(Phase::Transcribing), _) => (" Message · … transcribing ", " Esc cancel ".to_string()),
+            (None, Some(a)) => (" Message ", format!(" {} is answering… ", a.agent)),
+            (None, None) if self.speech_spec.is_some() => (" Message ", format!(" Enter send · Shift-Enter new line · /help · {key} speak ")),
+            (None, None) => (" Message ", " Enter send · Shift-Enter new line · /help ".to_string()),
         };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(if busy.is_some() { c(MUTED) } else { self.accent }))
-            .title(" Message ")
+            .title(title)
             .title(Line::from(hint).right_aligned().fg(c(MUTED)))
             .padding(Padding::horizontal(1));
         f.render_widget(Paragraph::new(input_lines).block(block), input);
@@ -2769,6 +2920,18 @@ fn styled_line(mut spans: Vec<Span<'static>>, cells: &[(char, Style)]) -> Line<'
     Line::from(spans)
 }
 
+/// A key that deletes the word before the cursor. Ctrl-Backspace arrives as
+/// Backspace+Ctrl only where the terminal speaks the kitty keyboard
+/// protocol; macOS Terminal and iTerm2 send it as `^H`, which reads as
+/// Ctrl-H. Option-Delete (`ESC DEL`, Alt-Backspace) is the macOS habit.
+fn is_word_backspace(k: &KeyEvent) -> bool {
+    match k.code {
+        KeyCode::Backspace => k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Char('h') => k.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
+}
+
 /// `Ctrl-Backspace`: drops the whitespace at the end, then the word before
 /// it, like a shell's Ctrl-W. A newline counts as whitespace, so
 /// "one\ntwo" goes to "one\n", then "".
@@ -2926,8 +3089,8 @@ impl Modal {
         if let Some(buf) = &mut self.input {
             match k.code {
                 KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(Reply::Text(buf.trim().to_string())),
+                _ if is_word_backspace(&k) => pop_word(buf),
                 KeyCode::Char(c) => buf.push(c),
-                KeyCode::Backspace if k.modifiers.contains(KeyModifiers::CONTROL) => pop_word(buf),
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -4872,6 +5035,31 @@ mod render_tests {
     }
 
     #[test]
+    fn macos_word_delete_keys_delete_words_everywhere() {
+        // Terminal.app and iTerm2 send Ctrl-Backspace as ^H (Ctrl-H) and
+        // Option-Delete as ESC DEL (Alt-Backspace).
+        for k in [KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL), KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)] {
+            let (mut app, rx) = idle_chat();
+            app.set_input("fix the bug", 11);
+            app.key(k);
+            assert_eq!(app.input, "fix the ", "{k:?}");
+            assert!(rx.try_recv().is_err(), "nothing sent");
+            let (mut app, _rx) = thread_app();
+            app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+            type_in(&mut app, "what about links");
+            app.key(k);
+            assert_eq!(app.thread_draft, "what about ", "{k:?}");
+            let (tx, _rx) = mpsc::channel();
+            let mut m = Modal::new(Request::Multiline { prompt: "p".into() }, tx);
+            for ch in "two three".chars() {
+                m.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            assert!(m.key(k).is_none());
+            assert_eq!(m.input.as_deref(), Some("two "), "{k:?}");
+        }
+    }
+
+    #[test]
     fn ctrl_backspace_ends_a_history_walk() {
         let (mut app, _rx) = idle_chat();
         send(&mut app, "A prompt");
@@ -6417,5 +6605,275 @@ mod render_tests {
             assert!(m.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
         }
         assert_eq!(m.input.as_deref(), Some("ab"));
+    }
+
+    // ---------------------------------------------------------- speech input
+
+    /// An idle chat with speech on: `spec` runs in a temp dir, and the
+    /// runs' events come out of the returned receiver for `pump`.
+    fn speech_chat(record: Option<Vec<String>>, transcribe: Vec<String>, output: crate::config::SpeechOutput) -> (App, Receiver<String>, Receiver<Msg>, tempfile::TempDir) {
+        let (mut app, rx) = idle_chat();
+        let (tx, events) = mpsc::channel();
+        app.tx = tx;
+        let dir = tempfile::tempdir().unwrap();
+        app.speech_spec = Some(crate::speech::tests::spec(dir.path(), record, transcribe, output));
+        (app, rx, events, dir)
+    }
+
+    use crate::speech::tests::sh;
+    use crate::config::SpeechOutput;
+
+    fn record_key(app: &mut App) {
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    }
+
+    /// Feeds the runs' events to the app until `done` holds.
+    fn pump_until(app: &mut App, events: &Receiver<Msg>, done: impl Fn(&App) -> bool) {
+        while !done(app) {
+            let m = events.recv_timeout(Duration::from_secs(10)).expect("a speech event");
+            app.msg(m);
+        }
+    }
+
+    fn pump(app: &mut App, events: &Receiver<Msg>) {
+        pump_until(app, events, |a| a.speech.is_none());
+    }
+
+    fn last_note(app: &App) -> String {
+        let e = app.chat.last().expect("a chat entry");
+        assert_eq!((e.role.as_str(), e.who.as_str()), ("system", "scarn"));
+        e.text.clone()
+    }
+
+    fn wav_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".wav")).count()
+    }
+
+    #[test]
+    fn the_record_key_with_speech_off_only_says_how_to_turn_it_on() {
+        let (mut app, rx) = idle_chat();
+        type_in(&mut app, "half typed");
+        key(&mut app, KeyCode::Left);
+        record_key(&mut app);
+        assert_eq!((app.input.as_str(), app.cursor), ("half typed", 9));
+        assert!(app.speech.is_none());
+        assert!(last_note(&app).starts_with("Speech input is off. Add a [speech] section with a transcribe command"), "{}", last_note(&app));
+        assert!(rx.try_recv().is_err());
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("Enter send · Shift-Enter new line · /help ") && !s.contains("speak"), "{s}");
+    }
+
+    #[test]
+    fn a_batch_run_fills_the_box_and_sends_nothing() {
+        let record = sh("printf RIFF > \"$1\"", &["{wav}"]);
+        let transcribe = sh("test -s \"$1\" && echo ' Fix the parser.' && echo '[BLANK_AUDIO]' && echo ' and its tests'", &["{wav}"]);
+        let (mut app, rx, events, dir) = speech_chat(Some(record), transcribe, SpeechOutput::Whole);
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("Enter send · Shift-Enter new line · /help · Ctrl-R speak"), "idle hint\n{s}");
+        record_key(&mut app);
+        assert_eq!(app.speech.as_ref().map(|s| s.phase), Some(Phase::Recording));
+        pump(&mut app, &events);
+        let s = screen(&app, 120, 30);
+        assert_eq!(message_box(&s), "Fix the parser. and its tests", "{s}");
+        assert_eq!(app.cursor, app.input.chars().count(), "the cursor at the end");
+        assert!(s.contains("╭ Message ─") && s.contains("Ctrl-R speak"), "back to idle\n{s}");
+        assert!(rx.try_recv().is_err() && app.chat.is_empty(), "nothing sent");
+        assert_eq!(wav_count(dir.path()), 0);
+        // The next run gets the next number.
+        record_key(&mut app);
+        assert_eq!(app.speech.as_ref().map(|s| s.run), Some(2));
+        pump(&mut app, &events);
+    }
+
+    #[test]
+    fn stream_lines_replace_the_box_and_stop_keeps_the_last() {
+        let t = sh("echo 'fix the'; sleep 0.1; echo ''; echo '[ Silence ]'; echo 'fix the parser'; sleep 30", &[]);
+        let (mut app, rx, events, _dir) = speech_chat(None, t, SpeechOutput::Stream);
+        record_key(&mut app);
+        pump_until(&mut app, &events, |a| a.input == "fix the");
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("╭ Message · ● recording ") && s.contains(" Ctrl-R stop · Esc cancel ╮"), "{s}");
+        assert_eq!(message_box(&s), "fix the");
+        pump_until(&mut app, &events, |a| a.input == "fix the parser");
+        record_key(&mut app);
+        pump(&mut app, &events);
+        assert_eq!((app.input.as_str(), app.cursor), ("fix the parser", 14));
+        assert!(app.chat.is_empty(), "a stop isn't a failure: {:?}", app.chat.last().map(|e| &e.text));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_box_is_read_only_while_speech_runs() {
+        let t = sh("echo 'so far'; sleep 30", &[]);
+        let (mut app, rx, events, _dir) = speech_chat(None, t, SpeechOutput::Stream);
+        for i in 0..40 {
+            app.msg(Msg::Chat { role: "assistant".into(), who: "claude".into(), text: format!("answer {i}") });
+        }
+        record_key(&mut app);
+        pump_until(&mut app, &events, |a| a.input == "so far");
+        type_in(&mut app, "typed");
+        for k in [KeyCode::Enter, KeyCode::Backspace, KeyCode::Delete, KeyCode::Up, KeyCode::Down, KeyCode::Left] {
+            key(&mut app, k);
+        }
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.input(Event::Paste("pasted".into()));
+        assert_eq!((app.input.as_str(), app.cursor), ("so far", 6), "unchanged");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        assert!(app.speech.is_some(), "still running");
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(app.chat_scroll, 15);
+        key(&mut app, KeyCode::PageDown);
+        key(&mut app, KeyCode::PageUp);
+        key(&mut app, KeyCode::End);
+        assert_eq!(app.chat_scroll, 0);
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.session_pane, "Ctrl-S still hides the Session pane");
+    }
+
+    #[test]
+    fn batch_transcription_shows_its_title_ignores_the_key_and_esc_cancels() {
+        let record = sh("printf RIFF > \"$1\"", &["{wav}"]);
+        let transcribe = sh("echo 'partial'; sleep 30", &["{wav}"]);
+        let (mut app, _rx, events, dir) = speech_chat(Some(record), transcribe, SpeechOutput::Stream);
+        record_key(&mut app);
+        pump_until(&mut app, &events, |a| a.input == "partial");
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("╭ Message · … transcribing ") && s.contains(" Esc cancel ╮") && !s.contains("Ctrl-R stop"), "{s}");
+        record_key(&mut app);
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err(), "the key did nothing");
+        assert_eq!(app.speech.as_ref().map(|s| s.phase), Some(Phase::Transcribing));
+        let run = app.speech.as_ref().unwrap().run;
+        key(&mut app, KeyCode::Esc);
+        assert!(app.speech.is_none());
+        assert_eq!(app.input, "", "Esc leaves the box empty");
+        assert_eq!(wav_count(dir.path()), 0, "and deletes the WAV");
+        // A line or exit from the killed run that comes later changes nothing.
+        app.msg(Msg::Speech { run, event: crate::speech::Event::Text("late".into()) });
+        app.msg(Msg::Speech { run, event: crate::speech::Event::Done(Ok("late".into())) });
+        assert_eq!(app.input, "");
+        assert!(app.chat.is_empty());
+    }
+
+    #[test]
+    fn esc_in_the_chat_pane_cancels_without_closing_it() {
+        let (mut app, _rx, _events, _dir) = speech_chat(None, sh("sleep 30", &[]), SpeechOutput::Stream);
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.clone().unwrap())));
+        key(&mut app, KeyCode::Char('c'));
+        assert!(app.chat_open);
+        record_key(&mut app);
+        assert!(app.speech.is_some(), "the chat pane has speech input");
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("Message · ● recording"), "{s}");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.speech.is_none() && app.chat_open, "cancelled, pane still open");
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.chat_open, "the next Esc closes it");
+        // Ctrl-W still works while a run is active.
+        key(&mut app, KeyCode::Char('c'));
+        record_key(&mut app);
+        app.key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(!app.chat_open && app.speech.is_some());
+    }
+
+    #[test]
+    fn a_draft_goes_to_the_history_when_a_run_starts() {
+        let (mut app, _rx, events, _dir) = speech_chat(None, sh("echo heard", &[]), SpeechOutput::Stream);
+        send(&mut app, "first");
+        type_in(&mut app, "half a thought");
+        record_key(&mut app);
+        assert_eq!(app.input, "", "the box is cleared");
+        pump(&mut app, &events);
+        assert_eq!(app.input, "heard");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "half a thought", "↑ brings the draft back");
+        assert_eq!(app.sent, ["first", "half a thought"]);
+
+        // During a walk the saved draft goes, not the recalled prompt; a
+        // repeat of the last entry isn't added twice.
+        app.set_input("", 0);
+        app.recall = None;
+        type_in(&mut app, "first");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "half a thought");
+        record_key(&mut app);
+        assert!(app.recall.is_none());
+        assert_eq!(app.sent, ["first", "half a thought", "first"]);
+        key(&mut app, KeyCode::Esc);
+        record_key(&mut app);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.sent, ["first", "half a thought", "first"], "an empty box adds nothing");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "first", "after Esc ↑ brings it back");
+    }
+
+    #[test]
+    fn a_draft_that_repeats_the_last_prompt_isnt_added_again() {
+        let (mut app, _rx, events, _dir) = speech_chat(None, sh("echo heard", &[]), SpeechOutput::Stream);
+        send(&mut app, "first");
+        send(&mut app, "run the tests");
+        // Typed again rather than recalled: no walk, the plain draft path.
+        type_in(&mut app, "run the tests");
+        record_key(&mut app);
+        assert_eq!(app.input, "", "the box is cleared");
+        pump(&mut app, &events);
+        assert_eq!(app.sent, ["first", "run the tests"]);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "run the tests");
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.input, "first");
+    }
+
+    #[test]
+    fn failures_and_silence_leave_the_box_empty_with_a_note() {
+        let t = sh("echo 'half'; echo 'model not found' >&2; exit 2", &[]);
+        let (mut app, _rx, events, _dir) = speech_chat(None, t, SpeechOutput::Whole);
+        record_key(&mut app);
+        pump(&mut app, &events);
+        let note = last_note(&app);
+        assert!(note.contains("`sh` failed") && note.contains("model not found"), "{note}");
+        assert_eq!(app.input, "");
+
+        app.speech_spec.as_mut().unwrap().transcribe = sh("echo '[BLANK_AUDIO]'", &[]);
+        record_key(&mut app);
+        pump(&mut app, &events);
+        assert_eq!((last_note(&app).as_str(), app.input.as_str()), ("Nothing was heard.", ""));
+
+        // A recorder that fails: its warning, and no transcriber.
+        let spec = app.speech_spec.as_mut().unwrap();
+        spec.record = Some(sh("echo 'no input device' >&2; exit 1", &["{wav}"]));
+        spec.transcribe = sh("echo should-not-run", &["{wav}"]);
+        record_key(&mut app);
+        pump(&mut app, &events);
+        assert!(last_note(&app).contains("no input device"));
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn the_record_key_does_nothing_outside_the_chat_message_box() {
+        let (mut app, _rx, _events, _dir) = speech_chat(None, sh("sleep 30", &[]), SpeechOutput::Stream);
+        let chat_len = |a: &App| a.chat.len();
+        // The workflow view, every focus.
+        app.msg(Msg::Workflow(true));
+        app.msg(Msg::State(Box::new(populated().st.clone().unwrap())));
+        for focus in [Focus::Agent, Focus::Tabs, Focus::Pipeline, Focus::Thread] {
+            app.focus = focus;
+            record_key(&mut app);
+            assert!(app.speech.is_none() && app.thread_draft.is_empty(), "{focus:?}");
+        }
+        // A dialog.
+        key(&mut app, KeyCode::Char('c'));
+        let (reply, _wait) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Input { prompt: "Name?".into() }, reply));
+        if let Overlay::Modal(m) = &mut app.overlay {
+            m.opened -= GRACE;
+        }
+        record_key(&mut app);
+        assert!(app.speech.is_none());
+        // The quit confirmation.
+        app.overlay = Overlay::QuitConfirm;
+        record_key(&mut app);
+        assert!(app.speech.is_none());
+        assert_eq!((app.speech_runs, chat_len(&app)), (0, 0), "no command started, nothing said");
     }
 }

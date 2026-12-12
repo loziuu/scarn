@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use anyhow::{Result, anyhow};
 
 use crate::agent::Usage;
-use crate::config::{UiConfig, UiMode};
+use crate::config::{SpeechConfig, UiConfig, UiMode};
 use crate::results::Ask;
 use crate::state::State;
 use crate::thread::{CardKind, How, Thread, ThreadEvent};
@@ -147,10 +147,11 @@ pub fn set_test_frontend(f: &'static dyn Frontend) {
 }
 
 /// Picks the frontend for this process. Call once, before anything is shown.
-pub fn init(mode: Mode, cfg: &UiConfig) -> Result<()> {
+/// `speech` is `[speech]`; only the dashboard has speech input.
+pub fn init(mode: Mode, cfg: &UiConfig, speech: Option<SpeechConfig>) -> Result<()> {
     let f: Box<dyn Frontend> = match mode {
         Mode::Simple => Box::new(simple::Simple::new(cfg.simple.clone())),
-        Mode::Dashboard => Box::new(dashboard::Dashboard::start(cfg.dashboard.clone())?),
+        Mode::Dashboard => Box::new(dashboard::Dashboard::start(cfg.dashboard.clone(), speech)?),
     };
     FRONTEND.set(f).map_err(|_| anyhow!("the frontend is already set"))
 }

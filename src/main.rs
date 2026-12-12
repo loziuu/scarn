@@ -10,6 +10,7 @@ mod kb;
 mod prompt;
 mod report;
 mod results;
+mod speech;
 mod state;
 mod thread;
 mod tools;
@@ -43,7 +44,9 @@ In the chat:
   /compact [focus] the agent summarizes the conversation, the summary replaces it
   /clear           clear the window and forget the conversation
   /help, /quit (save, discard or stay)
-In the dashboard chat, `↑↓` recall sent prompts and `PgUp`/`PgDn` scroll. The chat stays open
+In the dashboard chat, `↑↓` recall sent prompts and `PgUp`/`PgDn` scroll. With a `[speech]` config
+section, Ctrl-R records and puts the transcript in the Message box (Ctrl-R again stops, Esc cancels;
+nothing is sent until you press Enter); see scarn.example.toml. The chat stays open
 while a workflow runs (read-only): `c` opens a chat pane, Ctrl-W switches between chat and workflow. Chats are saved in ~/.scarn/work/<project>/chats/.
 In the workflow view, `f` moves focus (agent → tabs → pipeline), `1`-`4` pick a tab (the Log tab is
 gone: its messages head the State tab). With the pipeline focused, `↑↓` pick a step and show its
@@ -303,7 +306,7 @@ fn prepare_resume(cwd: &Path, cfg: Config, slug: Option<String>) -> Result<Optio
 fn chat_session(cwd: &Path, flag: Option<ui::Mode>, agent: Option<String>) -> Result<()> {
     let root = git::root(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let cfg = Config::load(Some(&root))?;
-    ui::init(ui::resolve_mode(flag, &cfg.ui), &cfg.ui)?;
+    ui::init(ui::resolve_mode(flag, &cfg.ui), &cfg.ui, cfg.speech.clone())?;
     // Read once; the chat's changes go here and the workflows read them.
     let live = config::Live::new(cfg);
     let session = match chat::ChatSession::new(root.clone(), live.clone(), agent) {

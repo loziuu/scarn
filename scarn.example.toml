@@ -132,3 +132,28 @@ mouse = true               # drag selects inside one pane and copies it (OSC 52;
 agent_output = "full"      # "full" (as it comes) | "tail" (last lines when the agent finishes) | "none"
 tail_lines = 8             # with "tail"
 color = true               # also off when NO_COLOR is set
+
+# Speech input in the dashboard chat: the record key (Ctrl-R) records, transcribes and
+# puts the text in the Message box; `Enter` still sends it. Off without [speech]. Like
+# [kb], a [speech] in the repo's config replaces the global one wholesale. scarn records
+# nothing itself: it runs these commands (argv lists, no shell). `{wav}` becomes a fresh
+# file in the temp directory, deleted after every run.
+#
+# [speech]
+# key = "ctrl-r"            # ctrl-<letter> | alt-<letter> | ctrl-alt-<letter> | f1–f12
+# output = "whole"          # "stream" (default: each stdout line is the whole transcript so far)
+#                           # | "whole" (all of stdout once it exits; whisper-cli needs this)
+# # The recorder writes {wav} and stops by itself (on silence or a time limit); the
+# # record key stops it early. Pick the one for your OS:
+# # macOS (sox: brew install sox), stops after 2 s of silence:
+# record = ["sox", "-q", "-d", "-r", "16000", "-c", "1", "-b", "16", "{wav}", "silence", "1", "0.1", "1%", "1", "2.0", "1%"]
+# # Linux (ffmpeg with PulseAudio/PipeWire), at most 30 s:
+# # record = ["ffmpeg", "-loglevel", "error", "-f", "pulse", "-i", "default", "-ar", "16000", "-ac", "1", "-t", "30", "-y", "{wav}"]
+# # Windows (ffmpeg; list your microphone's name with `ffmpeg -list_devices true -f dshow -i dummy`), at most 30 s:
+# # record = ["ffmpeg.exe", "-loglevel", "error", "-f", "dshow", "-i", "audio=Microphone (Realtek(R) Audio)", "-ar", "16000", "-ac", "1", "-t", "30", "-y", "{wav}"]
+# # The transcriber reads {wav} and prints the text (whisper.cpp; whisper-cli.exe on Windows):
+# transcribe = ["whisper-cli", "-m", "/path/to/ggml-base.en.bin", "-f", "{wav}", "-nt", "-np"]
+#
+# Without `record`, `transcribe` records and transcribes by itself (a streaming tool or a
+# wrapper script), and it must not use {wav}. It runs until it exits or the record key
+# stops it, keeping the text so far.
