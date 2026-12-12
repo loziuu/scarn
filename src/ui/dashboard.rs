@@ -95,36 +95,50 @@ pub struct Dashboard {
 /// apart where the terminal supports it (kitty, WezTerm, foot, Ghostty);
 /// others ignore the request. With `mouse`, the app also captures the mouse,
 /// so a drag can be kept inside one pane (the terminal's own selection runs
-/// across the whole screen). Turning the modes on also hooks panics, so a
+/// across the whole screen). Bracketed paste (not on Windows) makes a paste arrive as one
+/// `Event::Paste` instead of keystrokes, so a newline in it doesn't send the
+/// message halfway through. Turning the modes on also hooks panics, so a
 /// crash doesn't leave the shell in kitty-keyboard or mouse mode. Errors are
 /// ignored: a terminal that can't do it just keeps plain Enter.
 fn terminal_modes(on: bool, mouse: bool) {
+    let windows = cfg!(windows);
     if on {
         // Runs before ratatui's own hook (installed by try_init), which
         // leaves the alternate screen.
         let next = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = write_modes(&mut std::io::stdout(), false, mouse);
+            let _ = write_modes(&mut std::io::stdout(), false, mouse, windows);
             next(info);
         }));
     }
-    let _ = write_modes(&mut std::io::stdout(), on, mouse);
+    let _ = write_modes(&mut std::io::stdout(), on, mouse, windows);
 }
 
-fn write_modes(out: &mut impl Write, on: bool, mouse: bool) -> std::io::Result<()> {
-    use crossterm::event::{DisableMouseCapture, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+fn write_modes(out: &mut impl Write, on: bool, mouse: bool, windows: bool) -> std::io::Result<()> {
+    use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
     // Each mode is set on its own: on Windows the keyboard flags are
     // unsupported (an error), and that must not skip the mouse capture.
     // Without it the wheel reaches the prompt as arrow keys.
+    //
+    // Bracketed paste is never turned on on Windows: crossterm's Windows
+    // event reader can't deliver `Event::Paste`, and a console with VT
+    // support would honour the mode anyway, so the paste markers would
+    // arrive as keys (`Esc` closing the chat pane, `[200~` typed in the box).
     if on {
         let _ = crossterm::queue!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
         if mouse {
             let _ = crossterm::queue!(out, EnableMouseCapture);
         }
+        if !windows {
+            let _ = crossterm::queue!(out, EnableBracketedPaste);
+        }
     } else {
         let _ = crossterm::queue!(out, PopKeyboardEnhancementFlags);
         if mouse {
             let _ = crossterm::queue!(out, DisableMouseCapture);
+        }
+        if !windows {
+            let _ = crossterm::queue!(out, DisableBracketedPaste);
         }
     }
     out.flush()
@@ -673,6 +687,7 @@ impl App {
         match e {
             Event::Key(k) if k.kind == KeyEventKind::Press => self.key(k),
             Event::Mouse(m) => self.mouse(m),
+            Event::Paste(text) => self.paste(&text),
             _ => {}
         }
         if let Some(text) = self.copied.take() {
@@ -930,6 +945,37 @@ impl App {
                     KeyCode::Char('c') if self.chat_mode => self.chat_open = true,
                     _ if ctrl_w && self.chat_mode => self.view = View::Chat,
                     _ => self.browse_key(k),
+                }
+            }
+        }
+    }
+
+    /// A bracketed paste goes, as one edit with its newlines kept, to the
+    /// text input that has the focus, the same one `key` would type into: a
+    /// dialog's answer, the thread draft or the Message box. It never sends
+    /// or submits; that waits for the user's own `Enter`. With no text input
+    /// focused it is dropped, so pasted letters can't act as commands.
+    fn paste(&mut self, text: &str) {
+        let text = paste_text(text);
+        match &mut self.overlay {
+            Overlay::QuitConfirm => {}
+            Overlay::Modal(m) => {
+                if m.opened.elapsed() >= GRACE
+                    && let Some(buf) = &mut m.input
+                {
+                    buf.push_str(&text);
+                }
+            }
+            Overlay::None => {
+                let workflow = self.view == View::Workflow && !self.chat_open;
+                if workflow && self.focus == Focus::Thread {
+                    self.thread_draft.push_str(&text);
+                } else if self.view == View::Chat || self.chat_open {
+                    self.recall = None;
+                    self.cursor = self.cursor.min(self.input.chars().count());
+                    self.input.insert_str(char_byte(&self.input, self.cursor), &text);
+                    self.cursor += text.chars().count();
+                    self.goal = None;
                 }
             }
         }
@@ -2731,6 +2777,13 @@ fn pop_word(s: &mut String) {
     s.truncate(word);
 }
 
+/// Pasted text with its line endings as `\n`: terminals send a pasted line
+/// break as `\r` (and Windows text carries `\r\n`), and the inputs only
+/// know `\n`.
+fn paste_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// The byte offset of char `i` of `s`, or its length past the end. Through
 /// `char_indices`, so a slice never lands inside `ż`.
 fn char_byte(s: &str, i: usize) -> usize {
@@ -3661,17 +3714,37 @@ mod tests {
 
     #[test]
     fn mouse_capture_follows_the_config() {
-        let bytes = |on, mouse| {
+        let bytes = |on, mouse, windows| {
             let mut v = vec![];
-            write_modes(&mut v, on, mouse).unwrap();
+            write_modes(&mut v, on, mouse, windows).unwrap();
             String::from_utf8(v).unwrap()
         };
-        let on = bytes(true, true);
+        let on = bytes(true, true, false);
         assert!(on.contains("\x1b[>1u") && on.contains("\x1b[?1000h") && on.contains("\x1b[?1006h"), "{on:?}");
-        let off = bytes(false, true);
+        let off = bytes(false, true, false);
         assert!(off.contains("\x1b[<1u") && off.contains("\x1b[?1000l") && off.contains("\x1b[?1006l"), "{off:?}");
-        assert_eq!(bytes(true, false), "\x1b[>1u");
-        assert_eq!(bytes(false, false), "\x1b[<1u");
+        assert_eq!(bytes(true, false, false), "\x1b[>1u\x1b[?2004h");
+        assert_eq!(bytes(false, false, false), "\x1b[<1u\x1b[?2004l");
+        assert!(on.ends_with("\x1b[?2004h") && off.ends_with("\x1b[?2004l"), "bracketed paste with the mouse on too");
+    }
+
+    #[test]
+    fn bracketed_paste_is_never_turned_on_on_windows() {
+        for (on, mouse) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut v = vec![];
+            write_modes(&mut v, on, mouse, true).unwrap();
+            let s = String::from_utf8(v).unwrap();
+            assert!(!s.contains("?2004"), "{s:?}");
+            assert!(s.starts_with(if on { "\x1b[>1u" } else { "\x1b[<1u" }), "the other modes stay: {s:?}");
+            assert_eq!(s.contains("?1000"), mouse, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn pasted_line_endings_become_newlines() {
+        assert_eq!(paste_text("one\r\ntwo\rthree\nfour"), "one\ntwo\nthree\nfour");
+        assert_eq!(paste_text("\r\r\n"), "\n\n");
+        assert_eq!(paste_text("zażółć"), "zażółć");
     }
 }
 
@@ -4277,6 +4350,85 @@ mod render_tests {
         assert_eq!(app.input, "why\n");
         assert!(rx.try_recv().is_err(), "Shift-Enter sent the message from the chat pane");
         assert!(app.chat_open, "the pane stays open");
+    }
+
+    #[test]
+    fn a_paste_lands_in_the_message_box_at_the_cursor_without_sending() {
+        let (mut app, rx) = idle_chat();
+        app.sent.push("old prompt".into());
+        type_in(&mut app, "ab");
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(app.recall.is_some(), "walking the history");
+        app.set_input("[]", 1);
+        app.input(Event::Paste("fix the parser\r\nand add a test".into()));
+        assert_eq!(app.input, "[fix the parser\nand add a test]");
+        assert_eq!(app.cursor, 1 + "fix the parser\nand add a test".chars().count(), "after the pasted text");
+        assert!(app.recall.is_none(), "a paste ends the walk");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+        assert!(app.chat.is_empty());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(rx.try_recv().unwrap(), "[fix the parser\nand add a test]");
+        assert!(rx.try_recv().is_err(), "sent once");
+        assert_eq!(app.sent, ["old prompt", "[fix the parser\nand add a test]"]);
+    }
+
+    #[test]
+    fn a_paste_into_the_chat_pane_over_the_workflow_keeps_its_newline() {
+        // The chat pane opened with `c` while a workflow is on screen.
+        let (mut app, rx) = idle_chat();
+        app.view = View::Workflow;
+        app.chat_open = true;
+        app.input(Event::Paste("fix the parser\nand add a test".into()));
+        assert_eq!(app.input, "fix the parser\nand add a test");
+        assert_eq!(app.cursor, app.input.chars().count(), "after the pasted text");
+        assert!(rx.try_recv().is_err(), "nothing sent");
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_focused_dialog_answer_or_thread_draft() {
+        for req in [Request::Multiline { prompt: "Describe the work".into() }, Request::Input { prompt: "Branch".into() }] {
+            let (mut app, _) = idle_chat();
+            let (tx, rx) = mpsc::channel();
+            app.msg(Msg::Ask(req, tx));
+            app.input(Event::Paste("too early".into()));
+            if let Overlay::Modal(m) = &mut app.overlay {
+                assert_eq!(m.input.as_deref(), Some(""), "a new dialog ignores the paste");
+                m.opened -= GRACE;
+            }
+            app.input(Event::Paste("one\rtwo".into()));
+            assert!(rx.try_recv().is_err(), "a paste doesn't submit");
+            let Overlay::Modal(m) = &app.overlay else { panic!("the dialog closed") };
+            assert_eq!(m.input.as_deref(), Some("one\ntwo"));
+            assert_eq!(app.input, "", "nothing reached the Message box");
+        }
+
+        let (mut app, rx) = thread_app();
+        app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        type_in(&mut app, "see ");
+        app.input(Event::Paste("a\r\nb".into()));
+        assert_eq!(app.thread_draft, "see a\nb");
+        assert!(rx.try_recv().is_err(), "nothing said");
+    }
+
+    #[test]
+    fn a_paste_with_no_text_input_focused_does_nothing() {
+        // Browsing the workflow panes: a pasted `q` doesn't ask to quit.
+        let mut app = populated();
+        app.input(Event::Paste("q".into()));
+        assert!(matches!(app.overlay, Overlay::None));
+        assert_eq!(app.input, "");
+
+        // Choosing a dialog option: a pasted `y` doesn't answer it.
+        let (tx, rx) = mpsc::channel();
+        app.msg(Msg::Ask(Request::Confirm { title: "Is the work done correctly?".into(), body: String::new() }, tx));
+        if let Overlay::Modal(m) = &mut app.overlay {
+            m.opened -= GRACE;
+        }
+        app.input(Event::Paste("y\n".into()));
+        assert!(rx.try_recv().is_err());
+        let Overlay::Modal(m) = &app.overlay else { panic!("the dialog closed") };
+        assert!(m.input.is_none());
     }
 
     #[test]

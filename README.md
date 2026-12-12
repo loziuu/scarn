@@ -69,6 +69,10 @@ agent session that gave it, so a resumed chat can resume that session.
 In the dashboard chat, `Enter` sends and `Shift-Enter` starts a new line. Shift-Enter
 needs a terminal that tells it apart from Enter (kitty, WezTerm, foot, Ghostty); in
 others, such as GNOME Terminal or tmux without `extended-keys`, it sends like Enter.
+A multi-line paste (or dictation that arrives as a paste) lands in the Message box at
+the cursor, line breaks included, and waits for your `Enter`; it doesn't send at the
+first line break. A paste into a dialog's typed answer or the workflow thread works the
+same way, and a paste where no text box has the focus is ignored.
 `Ctrl-Backspace` is delete word: in the chat it deletes the word before the cursor, in
 the workflow thread and dialogs the last word. In terminals without the kitty keyboard
 protocol (the same ones) Ctrl-Backspace doesn't delete a word: it arrives as plain
@@ -480,6 +484,8 @@ under `%USERPROFILE%\.scarn` when `HOME` isn't set, and stops agents with
 
 - The dashboard's keyboard and mouse setup (kitty keyboard flags, mouse capture)
   is untested in Windows terminals; use `--ui simple` if it misbehaves.
+- Bracketed paste isn't available on Windows, so a paste arrives as typed keys: a
+  newline in a pasted text still sends the message at that point.
 - The agent lookup (`scarn doctor`, the chat's agent switch) matches the exact
   file name and doesn't add `.exe` or `.cmd`, so an agent named without its
   extension shows as not on PATH. Name the agent's command with its extension
